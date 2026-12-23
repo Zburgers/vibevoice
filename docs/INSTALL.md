@@ -1,108 +1,82 @@
-# VibeVoice Install
+# Install VibeVoice
 
-VibeVoice now resolves the local Whisper engine automatically. Settings default to `auto`; explicit paths are still supported for custom installs.
+Download the file for your system from the [latest release](https://github.com/Zburgers/vibevoice/releases/latest). The first time it opens, VibeVoice shows a setup page that checks your microphone, speech engine, model, shortcut and pasting.
 
-## Engine Resolution
+## Windows
 
-The app checks these locations before reporting Whisper as missing:
+For 64-bit Intel and AMD PCs.
 
-1. Explicit settings paths, when they exist
-2. `VIBEVOICE_ENGINE_DIR`, `WHISPER_ROOT`, or `WHISPER_CPP_ROOT`
-3. The user app-data engine directory
-   - Windows: `%LOCALAPPDATA%\VibeVoice\engines\whisper.cpp`
-   - Linux: `$XDG_DATA_HOME/vibevoice/engines/whisper.cpp` or `~/.local/share/vibevoice/engines/whisper.cpp`
-4. Legacy `~/tools/whisper.cpp`
+1. Run the `.exe` or `.msi`. If SmartScreen appears, choose **More info**, then **Run anyway**.
+2. In setup, choose **Install engine**, then **Download model**.
 
-The model is `ggml-base.en.bin`.
+Both downloads are checked before they are used. Earlier engine files are kept.
 
-## Windows Setup
+## macOS
 
-Starting with 0.2.8, open **Settings** or **Diagnostics → Whisper components**.
-Choose **Update Whisper engine** to install the recommended verified Windows
-x64 engine without a compiler, then **Verify / repair model** to verify or
-download the default English `base.en` model. Stop recording and transcription
-first. Progress and cancellation are available; earlier engine files are kept.
-The model action selects `base.en` and preserves any custom model file. Engine
-updates preserve the current model selection.
+For Intel and Apple Silicon Macs with macOS 12 or newer. The app is not notarized by Apple, so macOS asks you to approve it once.
 
-The distributed Windows app and installers are x64. The ARM64 engine package
-exists for native development builds; this release does not distribute or
-certify a native Windows ARM64 app.
+1. Open the `.dmg` and drag VibeVoice to Applications.
+2. Open it. macOS says it cannot verify the app.
+3. Open **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**.
+4. In Terminal, run `brew install whisper-cpp`. VibeVoice finds it by itself.
+5. In VibeVoice, choose **Download model**, then allow the microphone when asked.
+6. To let it paste, allow VibeVoice under **Privacy & Security > Accessibility**. macOS may ask for this again after an update.
 
-Component recommendations are pinned by the app release. Model repair also
-works on other platforms; Linux/macOS engine installation uses the manual setup
-below. The source-build script remains available for development/custom installs.
+## Linux
 
-From PowerShell:
+Install the package:
 
-```powershell
-cd app
-npm install
-npm run tauri dev
+```bash
+sudo dnf install ./VibeVoice-*.x86_64.rpm      # Fedora
+sudo apt install ./VibeVoice_*_amd64.deb       # Debian, Ubuntu
 ```
 
-Run the installer directly from the repository root:
+Then install the speech engine and model:
+
+```bash
+git clone https://github.com/Zburgers/vibevoice.git
+bash vibevoice/scripts/install-engine.sh
+```
+
+The script installs missing packages on Fedora, Debian and Ubuntu, builds whisper.cpp in `~/.local/share/vibevoice`, and downloads the model. You can delete the cloned folder afterwards. To check the result, run `bash vibevoice/scripts/check-system.sh`.
+
+### Shortcut and pasting on Wayland
+
+Your desktop asks once for the shortcut, and again when you change it.
+
+Pasting needs no permission when your user may write to `/dev/uinput`, which Steam's device rules already allow. Otherwise choose **Allow pasting** in setup, then turn on remote interaction and "Remember This Selection". GNOME then shows its orange sharing icon for a few seconds after each paste. Nothing on your screen is recorded either way.
+
+## Where VibeVoice looks for the engine
+
+1. The paths in **Settings > Speech engine > Advanced**, when set
+2. `VIBEVOICE_ENGINE_DIR`, `WHISPER_ROOT` or `WHISPER_CPP_ROOT`
+3. The app data folder
+   - Windows: `%LOCALAPPDATA%\VibeVoice\engines\whisper.cpp`
+   - Linux: `$XDG_DATA_HOME/vibevoice/engines/whisper.cpp` or `~/.local/share/vibevoice/engines/whisper.cpp`
+4. `~/tools/whisper.cpp`, used by older versions
+5. `whisper-cli` in `/opt/homebrew/bin`, `/usr/local/bin` or `/usr/bin`
+
+The default model is `ggml-base.en.bin`.
+
+## Build from source
+
+Install Node 22, Rust and the [Tauri system packages](https://v2.tauri.app/start/prerequisites/), then:
+
+```bash
+cd app
+npm install
+npm run tauri dev                                 # run it
+npm run tauri build                               # Linux or macOS packages
+npm run tauri build -- --bundles nsis,msi         # Windows installers
+```
+
+On Windows you can also build the engine from source:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
-```
-
-The Windows installer:
-
-- Installs Git, CMake, FFmpeg, and Visual Studio Build Tools with `winget` when missing
-- Clones `whisper.cpp` into `%LOCALAPPDATA%\VibeVoice\engines\whisper.cpp`
-- Downloads `ggml-base.en.bin`
-- Builds `whisper-cli.exe`
-- Creates `%TEMP%\vibevoice`
-
-If `winget` reports that CMake is installed but the same PowerShell window says `cmake is not recognized`, pull the latest repo changes and rerun the installer. The script refreshes the current process PATH and falls back to common CMake install locations such as `C:\Program Files\CMake\bin\cmake.exe`.
-
-Run a Windows readiness check:
-
-```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-windows.ps1
 ```
 
-## Linux Setup
+It installs Git, CMake, FFmpeg and Visual Studio Build Tools with `winget` when they are missing. If PowerShell still says `cmake is not recognized`, open a new window and run it again.
 
-```bash
-bash scripts/install-engine.sh
-```
-
-The Linux installer supports Fedora first and also handles Debian/Ubuntu package names. It installs a compiler toolchain, CMake, FFmpeg, recorder support, clipboard helpers, and paste helpers such as `wtype` and `xdotool`.
-
-Run a Linux readiness check:
-
-```bash
-bash scripts/check-system.sh
-```
-
-## Build Installers
-
-Windows:
-
-```powershell
-cd app
-npm install
-npm run tauri build -- --bundles nsis,msi
-```
-
-Linux:
-
-```bash
-cd app
-npm install
-npm run tauri build
-```
-
-Linux recording uses runtime recorder binaries, so the normal no-default-features build does not require CPAL or ALSA development headers. If you intentionally enable a CPAL-based Linux experiment later, install ALSA development headers first:
-
-```bash
-sudo dnf install -y alsa-lib-devel pkgconf-pkg-config
-```
-
-or:
-
-```bash
-sudo apt-get install -y libasound2-dev pkg-config
-```
+Linux records with `pw-record`, `arecord` or `ffmpeg`, so building needs no ALSA headers.
