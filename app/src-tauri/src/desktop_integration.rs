@@ -34,20 +34,23 @@ pub(super) struct DesktopStatus {
 }
 
 impl DesktopStatus {
-    fn snapshot(&self, native_paste: bool, auto_paste: bool) -> DesktopIntegration {
+    /// `native_paste` is None without a paste tool, or whether it may be used.
+    fn snapshot(&self, native_paste: Option<bool>, auto_paste: bool) -> DesktopIntegration {
         let (paste_backend, paste_ready) = if self.virtual_keyboard {
             (Backend::Native, true)
         } else if self.paste_portal {
             (Backend::Portal, self.paste_permitted)
-        } else if native_paste {
-            (Backend::Native, true)
+        } else if let Some(allowed) = native_paste {
+            (Backend::Native, allowed)
         } else {
             (Backend::Unavailable, false)
         };
         let paste_hint = match paste_backend {
             _ if paste_ready || !auto_paste => None,
-            Backend::Portal => Some("Allow automatic paste once so text lands in your app."),
-            _ => Some("Automatic paste is not available here. Text is copied instead."),
+            Backend::Unavailable => {
+                Some("Automatic paste is not available here. Text is copied instead.")
+            }
+            _ => Some("Allow automatic paste once so text lands in your app."),
         };
         DesktopIntegration {
             hotkey_backend: self.hotkey_backend,
@@ -67,7 +70,15 @@ pub(super) fn desktop_integration(
     settings: &Settings,
 ) -> Result<DesktopIntegration, String> {
     let status = data.desktop.lock().map_err(|error| error.to_string())?;
-    Ok(status.snapshot(diagnostics.paste_tool.is_some(), settings.auto_paste))
+    let native_paste = diagnostics.paste_tool.is_some().then(native_paste_allowed);
+    Ok(status.snapshot(native_paste, settings.auto_paste))
+}
+
+fn native_paste_allowed() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos_paste::is_allowed();
+    #[cfg(not(target_os = "macos"))]
+    true
 }
 
 pub(super) fn set_hotkey_status(app: &AppHandle, backend: Backend, hint: Option<String>) {
@@ -94,7 +105,9 @@ pub(super) async fn request_paste_permission(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = app;
+        #[cfg(target_os = "macos")]
+        macos_paste::ask_permission();
+        emit_state_changed(&app);
         Ok(())
     }
 }
@@ -109,27 +122,34 @@ mod tests {
             paste_portal: true,
             ..DesktopStatus::default()
         };
-        let waiting = status.snapshot(true, true);
+        let waiting = status.snapshot(Some(true), true);
         assert_eq!(waiting.paste_backend, Backend::Portal);
         assert!(!waiting.paste_ready);
         assert!(waiting.hint.unwrap().contains("Allow"));
-        assert_eq!(status.snapshot(true, false).hint, None);
+        assert_eq!(status.snapshot(Some(true), false).hint, None);
 
         status.paste_permitted = true;
-        let ready = status.snapshot(false, true);
+        let ready = status.snapshot(None, true);
         assert!(ready.paste_ready);
         assert_eq!(ready.hint, None);
 
         status.paste_permitted = false;
         status.virtual_keyboard = true;
-        let own_keys = status.snapshot(false, true);
+        let own_keys = status.snapshot(None, true);
         assert_eq!(own_keys.paste_backend, Backend::Native);
         assert!(own_keys.paste_ready && own_keys.hint.is_none());
         status.virtual_keyboard = false;
 
         status.paste_portal = false;
-        assert_eq!(status.snapshot(true, true).paste_backend, Backend::Native);
-        let missing = status.snapshot(false, true);
+        let native = status.snapshot(Some(true), true);
+        assert_eq!(native.paste_backend, Backend::Native);
+        assert!(native.paste_ready);
+        // A Mac without the Accessibility permission.
+        let not_allowed = status.snapshot(Some(false), true);
+        assert_eq!(not_allowed.paste_backend, Backend::Native);
+        assert!(!not_allowed.paste_ready);
+        assert!(not_allowed.hint.unwrap().contains("Allow"));
+        let missing = status.snapshot(None, true);
         assert_eq!(missing.paste_backend, Backend::Unavailable);
         assert!(!missing.paste_ready);
     }
@@ -141,6 +161,6 @@ mod tests {
             paste_portal: true,
             ..DesktopStatus::default()
         };
-        assert_eq!(status.snapshot(false, true).hint.as_deref(), Some("hotkey"));
+        assert_eq!(status.snapshot(None, true).hint.as_deref(), Some("hotkey"));
     }
 }

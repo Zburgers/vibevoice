@@ -20,7 +20,9 @@ For Intel and Apple Silicon Macs with macOS 12 or newer. The app is not notarize
 3. Open **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**.
 4. In Terminal, run `brew install whisper-cpp`. VibeVoice finds it by itself.
 5. In VibeVoice, choose **Download model**, then allow the microphone when asked.
-6. To let it paste, allow VibeVoice under **Privacy & Security > Accessibility**. macOS may ask for this again after an update.
+6. To let it paste, choose **Allow pasting** and turn VibeVoice on under **Privacy & Security > Accessibility**.
+
+After an update macOS may stop VibeVoice from pasting even though it still looks allowed. Remove it from the Accessibility list with the minus button, then choose **Allow pasting** again.
 
 ## Linux
 

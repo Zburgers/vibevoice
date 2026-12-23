@@ -86,7 +86,7 @@ export function setupChecks(state: AppState): Check[] {
       label: "Speech engine",
       ok: diagnostics.whisper_found,
       detail: diagnostics.whisper_found ? "Installed."
-        : isMac(diagnostics.platform) ? "Not installed yet. In Terminal, run: brew install whisper-cpp"
+        : isMac(diagnostics.platform) ? "In Terminal, run: brew install whisper-cpp"
           : "The speech engine is not installed yet.",
       fix: catalog?.engine_supported ? { label: "Install engine", action: "install_engine" }
         : isMac(diagnostics.platform) ? { label: "Check again", action: "recheck" } : manualSetup,

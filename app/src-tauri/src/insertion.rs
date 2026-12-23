@@ -26,7 +26,7 @@ pub(super) struct PendingRestore {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PasteError {
     /// Nothing here can paste yet; the text tells the user what to do.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(windows, allow(dead_code))]
     NotReady(String),
     Failed(String),
 }
@@ -309,6 +309,11 @@ pub(super) fn execute_insertion_transaction(
 
 #[cfg(target_os = "macos")]
 fn paste_from_clipboard(_app: &AppHandle) -> Result<String, PasteError> {
+    if !macos_paste::is_allowed() {
+        return Err(PasteError::NotReady(
+            "Copied. Press Cmd+V to paste, or choose Allow pasting in VibeVoice.".into(),
+        ));
+    }
     macos_paste::paste().map_err(PasteError::Failed)
 }
 
