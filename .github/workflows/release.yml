@@ -37,7 +37,7 @@ jobs:
             args: ""
           - name: macOS universal
             platform: darwin-aarch64
-            os: macos-14
+            os: macos-15
             args: --target universal-apple-darwin
 
     steps:
@@ -82,7 +82,7 @@ jobs:
           toolchain: stable
 
       - name: Install macOS targets
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Cache Rust
