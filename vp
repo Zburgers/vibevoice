@@ -38,15 +38,15 @@ REC_PID=""
 
 echo "Transcribing..."
 
+# Without timestamps (-nt) Whisper drops whole passages of long recordings.
 "$WHISPER" \
   -m "$MODEL" \
   -f "$AUDIO" \
   -otxt \
   -of "$OUT" \
-  -nt \
   -np >/dev/null 2>&1
 
-TEXT="$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$OUT.txt")"
+TEXT="$(tr -s '[:space:]' ' ' < "$OUT.txt" | sed 's/^ //;s/ $//')"
 
 echo
 echo "$TEXT"

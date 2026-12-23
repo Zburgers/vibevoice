@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
   if [[ "$1" == -of ]]; then out="$2"; shift; fi
   shift
 done
-printf '  private transcript  \n' > "$out.txt"
+printf '  private\n transcript  \n' > "$out.txt"
 stat -c '%a' "$out.txt" > "$VP_TEST_LOG/transcript-mode"
 SH
 cat > "$fixture/bin/wl-copy" <<'SH'

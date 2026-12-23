@@ -6,3 +6,4 @@ app/src-tauri/target/
 skills-lock.json
 outputs/
 .hallmark/
+__pycache__/

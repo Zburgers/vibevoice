@@ -51,6 +51,20 @@ python3 benchmarks/summarize_hybrid.py \
   --max-audio-ms 5500 --output /tmp/hybrid-results.json
 ```
 
+## Long dictations: whole file against live
+
+Only `test-clean` (347 MB) is needed. The first command joins consecutive utterances of one speaker, with 0 to 0.8 s of added room tone, into eight clips each near 15, 30, 60 and 90 seconds. The benchmark runs the app's own splitting code with the engine found by the `auto` setting. Engine runs are real and timed; only the waiting for speech is simulated.
+
+```sh
+python3 benchmarks/prepare_long_dictation.py --split-root /path/to/LibriSpeech/test-clean --output-dir /tmp/long
+cd app/src-tauri
+VV_BENCH_MANIFEST=/tmp/long/manifest.json VV_BENCH_OUT=/tmp/long.jsonl \
+  cargo test --lib long_dictation_benchmark -- --ignored
+python3 ../../benchmarks/score_long_dictation.py /tmp/long/manifest.json /tmp/long.jsonl
+```
+
+Set `VV_BENCH_SECONDS=60` to run one length only.
+
 ## Compare a persistent whisper.cpp server
 
 On Linux, use the experimental loopback runner to separate server/model startup from short-clip request latency. The server and all audio requests bind to `127.0.0.1`; the script terminates the server when the run ends.
