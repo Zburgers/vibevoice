@@ -70,6 +70,11 @@ export function assembleArtifacts(input, output, version, repository, notes, dat
       entries[bundle] = entry;
     }
     manifest.platforms[platform] = entries[genericUpdaterBundle[platform]];
+    // The Mac build is universal, so Intel Macs update from the same file.
+    if (platform === 'darwin-aarch64') {
+      manifest.platforms['darwin-x86_64'] = entries.app;
+      manifest.platforms['darwin-x86_64-app'] = entries.app;
+    }
     for (const name of receipt.files) {
       if (basename(name) !== name || name === 'latest.json' || name === 'platform.json' || assets.has(name)) throw new Error(`Invalid or duplicate release asset: ${name}`);
       const path = join(dir, name);
