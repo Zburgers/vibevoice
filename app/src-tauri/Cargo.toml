@@ -31,13 +31,11 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tauri-plugin-updater = "^2"
 tauri-plugin-process = "^2"
-# Newer releases need Tauri 2.12; keep the qualified 2.11 runtime.
-tauri-plugin-single-instance = "=2.4.3"
+tauri-plugin-single-instance = "2"
 tauri-plugin-opener = "2"
-tauri-plugin-autostart = "=2.5.1"
-tauri-plugin-dialog = "=2.4.0"
-# Keep the dialog dependency compatible with the qualified Tauri 2.11 runtime.
-tauri-plugin-fs = "=2.4.2"
+tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 cpal = "0.15"
