@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>VibeVoice</title>
+  <rect x="82" y="82" width="860" height="860" rx="196" fill="#55555b"/>
+  <rect x="94" y="94" width="836" height="836" rx="184" fill="#0d0d0f"/>
+  <g fill="#f1f1f3">
+    <rect x="200" y="434" width="80" height="156" rx="40"/>
+    <rect x="334" y="374" width="84" height="276" rx="42"/>
+    <rect x="466" y="302" width="92" height="420" rx="46"/>
+    <rect x="606" y="374" width="84" height="276" rx="42"/>
+    <rect x="744" y="434" width="80" height="156" rx="40"/>
+  </g>
+</svg>
