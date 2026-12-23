@@ -1,33 +1,30 @@
 import {
   AlertTriangle,
-  BookOpen,
   CheckCircle2,
   Clipboard,
-  Home,
   Loader2,
   Mic,
-  Settings,
   Square,
-  Wrench,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
-export type TabKey = "control" | "settings" | "library" | "diagnostics";
-export type LibraryMode = "history" | "dictionary";
+export type TabKey = "home" | "history" | "settings";
 export type VoiceState = "Ready" | "Preparing" | "Recording" | "Processing" | "Inserted" | "Copied" | "Error";
 export type Phase = "ready" | "preparing" | "recording" | "transcribing" | "inserted" | "copied" | "error";
 export type Tone = "good" | "warn" | "bad" | "neutral" | "accent";
+
+export type OutputMode = "verbatim" | "clean" | "polished" | "prompt" | "terminal";
 
 export type Settings = {
   whisper_binary_path: string;
   model_path: string;
   fast_model_path: string;
   model_strategy: "auto" | "base_only";
-  output_mode: "verbatim" | "clean" | "polished";
+  output_mode: OutputMode;
   transcription_timeout_seconds: number;
   transcription_threads: number;
   hotkey: string;
-  recording_mode: "toggle";
+  recording_mode: "toggle" | "hold";
   auto_paste: boolean;
   clipboard_fallback: boolean;
   dictionary_cleanup: boolean;
@@ -36,6 +33,8 @@ export type Settings = {
   history_retention_days: number;
   pill_always_on_top: boolean;
   start_on_login: boolean;
+  live_transcription: boolean;
+  onboarding_complete: boolean;
 };
 
 export type Diagnostics = {
@@ -84,7 +83,18 @@ export type DictionaryRule = {
   enabled: boolean;
 };
 
+/** How the hotkey and paste reach other apps on this desktop. */
+export type DesktopIntegration = {
+  hotkey_backend: "portal" | "native" | "unavailable";
+  paste_backend: "portal" | "native" | "unavailable";
+  /** False when auto-paste still needs a one-time system permission. */
+  paste_ready: boolean;
+  /** Plain-language next step for the user, or null when nothing is needed. */
+  hint: string | null;
+};
+
 export type AppState = {
+  desktop_integration?: DesktopIntegration;
   whisper_update?: WhisperCatalog;
   app_version: string;
   voice_state: VoiceState;
@@ -166,6 +176,8 @@ export const fallbackState: AppState = {
     history_retention_days: 0,
     pill_always_on_top: true,
     start_on_login: false,
+    live_transcription: true,
+    onboarding_complete: false,
   },
   diagnostics: {
     whisper_found: false,
@@ -232,15 +244,8 @@ export const phaseIcons: Record<Phase, LucideIcon> = {
   error: AlertTriangle,
 };
 
-export const navItems: Array<{ key: TabKey; label: string; icon: LucideIcon }> = [
-  { key: "control", label: "Control", icon: Home },
-  { key: "settings", label: "Settings", icon: Settings },
-  { key: "library", label: "Library", icon: BookOpen },
-  { key: "diagnostics", label: "Diagnostics", icon: Wrench },
-];
-
 export function formatDuration(duration: number | null) {
-  if (!duration) return "No duration";
+  if (!duration) return "";
   if (duration < 1000) return `${duration} ms`;
   return `${(duration / 1000).toFixed(1)} s`;
 }
@@ -249,7 +254,6 @@ export function actionLabel(state: VoiceState) {
   if (state === "Recording") return "Stop recording";
   if (state === "Preparing") return "Cancel start";
   if (state === "Processing") return "Cancel transcription";
-  if (state === "Error") return "Retry recording";
   return "Start recording";
 }
 

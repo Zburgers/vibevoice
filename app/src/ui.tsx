@@ -1,80 +1,122 @@
-import {
-  CheckCircle2,
-  X,
-} from "lucide-react";
-import type { LucideIcon } from "lucide-react";
-import { phaseCopy, phaseIcons, phaseTone } from "./types";
-import type { Phase } from "./types";
+import { useEffect, useId, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { listen } from "@tauri-apps/api/event";
+import type { MeterPayload } from "./types";
+import { Waveform } from "./Waveform";
+import type { BandSource } from "./Waveform";
 
-export function StatusChip({ phase }: { phase: Phase }) {
-  const Icon = phaseIcons[phase];
+/** Listens to the ~16/s meter events itself and draws them without re-rendering anything. */
+export function VoiceMeter({ active, working = false }: { active: boolean; working?: boolean }) {
+  const bands = useRef<BandSource>({ values: [], notify: () => undefined });
+  useEffect(() => {
+    if (!active) return;
+    const subscription = listen<MeterPayload>("vibevoice-meter-changed", ({ payload }) => {
+      bands.current.values = payload.mic_bands ?? [];
+      bands.current.notify();
+    });
+    subscription.catch(() => undefined);
+    return () => {
+      void subscription.then((stop) => stop()).catch(() => undefined);
+      bands.current.values = [];
+      bands.current.notify();
+    };
+  }, [active]);
+  return <div className="voice-meter" aria-hidden="true">{(active || working) && <Waveform bands={bands} count={61} working={working} />}</div>;
+}
+
+export function RecordingTimer({ startedAt }: { startedAt: string | null }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const seconds = startedAt ? Math.max(0, Math.floor((now - new Date(startedAt).getTime()) / 1000)) : 0;
+  return <span className="timer" aria-hidden="true">{`${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`}</span>;
+}
+
+export function Shortcut({ keys }: { keys: string }) {
   return (
-    <span className={`status-chip tone-${phaseTone[phase]}`} title={phaseCopy[phase]}>
-      <Icon size={14} aria-hidden="true" className={phase === "preparing" || phase === "transcribing" ? "spin" : ""} />
-      <span>{phaseCopy[phase]}</span>
+    <span className="shortcut" role="group" aria-label={keys}>
+      {keys.split("+").map((key, index) => <kbd key={`${key}-${index}`}>{key.trim()}</kbd>)}
     </span>
   );
 }
 
-export function Metric({ icon: Icon, label, value }: { icon: LucideIcon; label: string; value: string }) {
+/** One setting: name and help on the left, control on the right. */
+export function Row({ label, help, labelId, htmlFor, children }: { label: string; help?: ReactNode; labelId?: string; htmlFor?: string; children: ReactNode }) {
+  const Label = htmlFor ? "label" : "span";
   return (
-    <article className="metric-card">
-      <Icon size={18} />
-      <span>{label}</span>
-      <strong>{value}</strong>
-    </article>
-  );
-}
-
-export function MicVisualizer({ bands = [], active, compact = false }: { bands?: readonly number[]; active: boolean; compact?: boolean }) {
-  const bandLevel = (index: number) => {
-    const value = bands[index];
-    return active && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
-  };
-  return (
-    <span className={`mic-visualizer ${active ? "is-active" : ""} ${compact ? "is-compact" : ""}`} aria-hidden="true">
-      {Array.from({ length: compact ? 6 : 12 }).map((_, index) => {
-        const energy = compact ? Math.max(bandLevel(index * 2), bandLevel(index * 2 + 1)) : bandLevel(index);
-        const height = Math.round((compact ? 3 : 4) + energy * (compact ? 19 : 34));
-        return <span key={index} style={{ height: `${height}px`, opacity: active ? 0.3 + energy * 0.65 : 0.3 }} />;
-      })}
-    </span>
-  );
-}
-
-export function Field({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
-  return (
-    <label className="field">
-      <span>{label}</span>
-      <input value={value} onChange={(event) => onChange(event.target.value)} />
-    </label>
-  );
-}
-
-export function Toggle({ icon: Icon, label, value, onClick }: { icon: LucideIcon; label: string; value: boolean; onClick: () => void }) {
-  return (
-    <button type="button" className={`toggle ${value ? "is-on" : ""}`} onClick={onClick}>
-      <Icon size={18} />
-      <span>{label}</span>
-      <strong>{value ? "On" : "Off"}</strong>
-    </button>
-  );
-}
-
-export function RuleToggle({ enabled, onClick }: { enabled: boolean; onClick: () => void }) {
-  return (
-    <button type="button" className="rule-toggle" onClick={onClick}>
-      {enabled ? <CheckCircle2 size={15} /> : <X size={15} />}
-      <span>{enabled ? "On" : "Off"}</span>
-    </button>
-  );
-}
-
-export function EmptyState({ icon: Icon, title }: { icon: LucideIcon; title: string }) {
-  return (
-    <div className="empty-state">
-      <Icon size={22} />
-      <span>{title}</span>
+    <div className="row">
+      <div className="row-text">
+        <Label className="row-label" id={labelId} htmlFor={htmlFor}>{label}</Label>
+        {help && <span className="row-help" id={labelId && `${labelId}-help`}>{help}</span>}
+      </div>
+      <div className="row-control">{children}</div>
     </div>
+  );
+}
+
+export function Switch({ checked, label, labelledBy, describedBy, onChange }: {
+  checked: boolean; label?: string; labelledBy?: string; describedBy?: string; onChange: (checked: boolean) => void;
+}) {
+  return (
+    <button type="button" role="switch" className="switch" aria-checked={checked} aria-label={label}
+      aria-labelledby={labelledBy} aria-describedby={describedBy} onClick={() => onChange(!checked)}>
+      <span />
+    </button>
+  );
+}
+
+export function SwitchRow({ label, help, checked, onChange }: { label: string; help?: string; checked: boolean; onChange: (checked: boolean) => void }) {
+  const id = useId();
+  return (
+    <Row label={label} help={help} labelId={id}>
+      <Switch checked={checked} labelledBy={id} describedBy={help ? `${id}-help` : undefined} onChange={onChange} />
+    </Row>
+  );
+}
+
+/** Saves on Enter or when leaving the box, so a half-typed number is never stored. */
+export function NumberRow({ label, help, unit, value, min, max, onSave }: {
+  label: string; help?: string; unit: string; value: number; min: number; max: number; onSave: (value: number) => void;
+}) {
+  const id = useId();
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => setDraft(String(value)), [value]);
+  function commit() {
+    const typed = Number.parseInt(draft, 10);
+    const next = Number.isNaN(typed) ? value : Math.min(max, Math.max(min, typed));
+    setDraft(String(next));
+    if (next !== value) onSave(next);
+  }
+  return (
+    <Row label={label} help={help} htmlFor={id}>
+      <input id={id} type="number" min={min} max={max} value={draft} onChange={(event) => setDraft(event.target.value)}
+        onBlur={commit} onKeyDown={(event) => event.key === "Enter" && commit()} />
+      <span className="unit">{unit}</span>
+    </Row>
+  );
+}
+
+/** Asks once, in place, before doing something that cannot be undone. */
+export function ConfirmButton({ label, question, confirmLabel, disabled, onConfirm }: {
+  label: string; question: string; confirmLabel: string; disabled?: boolean; onConfirm: () => void;
+}) {
+  const [asking, setAsking] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const wasAsking = useRef(false);
+  useEffect(() => {
+    if (wasAsking.current && !asking) trigger.current?.focus();
+    wasAsking.current = asking;
+  }, [asking]);
+  if (!asking) {
+    return <button ref={trigger} type="button" className="ghost-button danger" disabled={disabled} onClick={() => setAsking(true)}>{label}</button>;
+  }
+  return (
+    <span className="confirm" role="group" aria-label={question} onKeyDown={(event) => event.key === "Escape" && setAsking(false)}>
+      <span>{question}</span>
+      <button type="button" className="secondary-action danger" onClick={() => { setAsking(false); onConfirm(); }}>{confirmLabel}</button>
+      <button type="button" className="ghost-button" autoFocus onClick={() => setAsking(false)}>Keep</button>
+    </span>
   );
 }

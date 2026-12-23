@@ -1,39 +1,38 @@
 import { cleanup, render } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
-import { MicVisualizer } from "./ui";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Waveform } from "./Waveform";
+import type { BandSource } from "./Waveform";
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-describe("frequency-band visualizer", () => {
-  it("shows equal-strength low and high sounds in different bars", () => {
-    const low = Array<number>(12).fill(0);
-    const high = Array<number>(12).fill(0);
-    low[2] = high[10] = 0.8;
-    const view = render(<MicVisualizer bands={low} active />);
-    const heights = () => Array.from(view.container.querySelectorAll(".mic-visualizer > span"))
-      .map(bar => Number.parseInt((bar as HTMLElement).style.height));
-    const lowHeights = heights();
-    expect(lowHeights[2]).toBeGreaterThan(lowHeights[10]);
-    view.rerender(<MicVisualizer bands={high} active />);
-    const highHeights = heights();
-    expect(highHeights[10]).toBeGreaterThan(highHeights[2]);
-    expect(highHeights[10]).toEqual(lowHeights[2]);
+/** Runs animation frames on demand; returns how many ran before the lines settled. */
+function manualFrames() {
+  const queue: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => queue.push(callback));
+  vi.stubGlobal("cancelAnimationFrame", () => { queue.length = 0; });
+  return () => { let ran = 0; while (queue.length && ran < 500) { queue.shift()!(0); ran += 1; } return ran; };
+}
+
+describe("waveform", () => {
+  it("follows the voice, then stops using the CPU once it settles", () => {
+    const settle = manualFrames();
+    const bands = { current: { values: [] as number[], notify: () => undefined } as BandSource };
+    const view = render(<Waveform bands={bands} count={15} />);
+    settle();
+    const middle = () => (view.container.querySelectorAll<HTMLElement>(".waveform i")[7]).style.transform;
+    expect(middle()).toBe("scaleY(0.100)");
+    bands.current.values = Array(12).fill(1);
+    bands.current.notify();
+    expect(settle()).toBeLessThan(60);
+    expect(middle()).toBe("scaleY(1.000)");
+    expect(settle()).toBe(0);
   });
 
-  it("stays quiet with missing data or when recording ends", () => {
-    const view = render(<MicVisualizer active />);
-    const quiet = () => Array.from(view.container.querySelectorAll(".mic-visualizer > span"))
-      .every(bar => (bar as HTMLElement).style.height === "4px");
-    expect(quiet()).toBe(true);
-    view.rerender(<MicVisualizer active={false} bands={Array(12).fill(1)} />);
-    expect(quiet()).toBe(true);
-  });
-
-  it("preserves high-frequency activity in the compact pill and clamps malformed values", () => {
-    const view = render(<MicVisualizer compact active bands={[NaN, Infinity, -1, 0, 0, 0, 0, 0, 0, 0, 2, 0]} />);
-    const bars = view.container.querySelectorAll(".mic-visualizer > span");
-    expect(bars).toHaveLength(6);
-    expect((bars[0] as HTMLElement).style.height).toBe("3px");
-    expect((bars[5] as HTMLElement).style.height).toBe("22px");
+  it("leaves the working animation to CSS", () => {
+    const settle = manualFrames();
+    const bands = { current: { values: [1, 1], notify: () => undefined } as BandSource };
+    const view = render(<Waveform bands={bands} count={9} working />);
+    expect(settle()).toBe(0);
+    expect(view.container.querySelector<HTMLElement>(".waveform i")!.style.transform).toBe("");
   });
 });
