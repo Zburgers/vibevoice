@@ -133,6 +133,20 @@ ensure_whisper_repo() {
     return 0
   }
 
+  # An engine installed by an older release sits on an older pinned commit. Move
+  # an unmodified checkout to the current pin; never touch local changes.
+  if [[ -d "$ENGINE_ROOT/.git" && "$(git -C "$ENGINE_ROOT" rev-parse HEAD)" != "$WHISPER_COMMIT" ]]; then
+    if [[ -n "$(git -C "$ENGINE_ROOT" status --porcelain --untracked-files=no)" ]]; then
+      say "$ENGINE_ROOT has local changes, so it was not updated."
+      say "Set VIBEVOICE_ENGINE_DIR to an empty directory to install $WHISPER_REF separately."
+      exit 1
+    fi
+    say "Updating whisper.cpp to $WHISPER_REF."
+    run git -C "$ENGINE_ROOT" fetch --depth 1 origin tag "$WHISPER_REF" --no-tags
+    run git -C "$ENGINE_ROOT" checkout --quiet --detach "$WHISPER_COMMIT"
+    rm -f "$cli"
+  fi
+
   if [[ -x "$cli" && -f "$model" ]]; then
     verify_checkout
     if verify_model "$model"; then
@@ -196,7 +210,11 @@ ensure_whisper_repo() {
 
 main() {
   if [[ "$(uname -s)" != "Linux" ]]; then
-    say "Use scripts/install-windows.ps1 on Windows."
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      say "Automatic engine setup is not available on macOS. Build whisper.cpp, then choose whisper-cli and the model in VibeVoice Settings."
+    else
+      say "Use scripts/install-windows.ps1 on Windows."
+    fi
     exit 1
   fi
   install_linux_packages

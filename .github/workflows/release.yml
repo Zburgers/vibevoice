@@ -35,10 +35,10 @@ jobs:
             platform: linux-x86_64
             os: ubuntu-22.04
             args: ""
-          - name: macOS Apple Silicon
+          - name: macOS universal
             platform: darwin-aarch64
-            os: macos-14
-            args: --target aarch64-apple-darwin
+            os: macos-15
+            args: --target universal-apple-darwin
 
     steps:
       - name: Checkout
@@ -81,9 +81,9 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Install macOS target
-        if: matrix.os == 'macos-14'
-        run: rustup target add aarch64-apple-darwin
+      - name: Install macOS targets
+        if: matrix.os == 'macos-15'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Cache Rust
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2

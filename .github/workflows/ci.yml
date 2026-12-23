@@ -55,9 +55,6 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev
 
-      - name: Install disposable X11 clipboard test display
-        run: sudo apt-get install -y --no-install-recommends xvfb xauth
-
       - name: Cache Rust
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
@@ -71,9 +68,6 @@ jobs:
 
       - name: Run Rust tests
         run: cargo test --locked --manifest-path app/src-tauri/Cargo.toml --no-default-features
-
-      - name: Verify native empty Linux clipboard and inaccessible display
-        run: xvfb-run -a cargo test --locked --manifest-path app/src-tauri/Cargo.toml linux_empty_clipboard_native_probe -- --ignored --test-threads=1
 
   frontend:
     name: Frontend checks
@@ -114,7 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-14]
+        os: [windows-latest, macos-15]
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -143,9 +137,31 @@ jobs:
         run: cargo test --locked --manifest-path app/src-tauri/Cargo.toml windows_mixed_clipboard_native_probe -- --ignored --test-threads=1
       - name: Run native Clippy
         run: cargo clippy --locked --manifest-path app/src-tauri/Cargo.toml --all-targets -- -D warnings
-      - name: Build native release executable without publishing
+      - name: Build the Windows app without publishing
+        if: runner.os == 'Windows'
         run: npm run tauri -- build --no-bundle -- --locked
         working-directory: app
+      - name: Open the Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/smoke-windows.ps1 app/src-tauri/target/release/vibevoice.exe
+      - name: Build the universal Mac app without publishing
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          npm run tauri -- build --target universal-apple-darwin --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}' -- --locked
+        working-directory: app
+      - name: Open the Mac app
+        if: runner.os == 'macOS'
+        run: bash scripts/smoke-macos.sh app/src-tauri/target/universal-apple-darwin/release/bundle/macos/VibeVoice.app
+      - name: Keep screenshots and the Mac app
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: smoke-${{ matrix.os }}
+          path: smoke/
+          if-no-files-found: warn
+          retention-days: 7
 
   workflow-and-scripts:
     name: Workflow and script checks
@@ -165,6 +181,7 @@ jobs:
           shellcheck scripts/*.sh vp
           bash scripts/test-vp.sh
           node --test scripts/*.test.mjs
+          python3 -m unittest discover -s benchmarks -v
 
       - name: Parse PowerShell scripts
         shell: pwsh

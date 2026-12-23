@@ -1,4 +1,4 @@
-//! Native emptiness probes. Unavailable access must never mean empty.
+//! Native clipboard probes, and full snapshots on Linux.
 
 #[cfg(target_os = "windows")]
 pub fn is_empty() -> Result<bool, String> {
@@ -6,127 +6,226 @@ pub fn is_empty() -> Result<bool, String> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn is_empty() -> Result<bool, String> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        use wl_clipboard_rs::paste::{get_mime_types, ClipboardType, Error, Seat};
-        return match get_mime_types(ClipboardType::Regular, Seat::Unspecified) {
-            Ok(types) => {
-                if types.is_empty() {
-                    return Ok(true);
-                }
-                can_preserve_types(&types.into_iter().collect::<Vec<_>>())?;
-                Ok(false)
-            }
-            Err(Error::ClipboardEmpty) => Ok(true),
-            Err(error) => Err(format!("Could not inspect Wayland clipboard: {error}")),
-        };
-    }
-    use x11rb::{
-        connection::Connection,
-        protocol::{
-            xproto::{AtomEnum, ConnectionExt, CreateWindowAux, WindowClass},
-            Event,
-        },
+const SNAPSHOT_TIME: std::time::Duration = std::time::Duration::from_millis(700);
+#[cfg(target_os = "linux")]
+const SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+pub type Format = (String, Vec<u8>);
+
+/// Saves every format, so rich contents survive a paste.
+#[cfg(target_os = "linux")]
+pub fn snapshot(app: &tauri::AppHandle) -> Result<super::ClipboardSnapshot, String> {
+    let deadline = std::time::Instant::now() + SNAPSHOT_TIME;
+    let formats = match wayland_formats(deadline) {
+        Some(formats) => formats?,
+        None => gtk_formats(app, deadline)?,
     };
-    let (connection, _) = x11rb::connect(None).map_err(|error| error.to_string())?;
-    let clipboard = connection
-        .intern_atom(false, b"CLIPBOARD")
-        .map_err(|error| error.to_string())?
-        .reply()
-        .map_err(|error| error.to_string())?
-        .atom;
-    let owner = connection
-        .get_selection_owner(clipboard)
-        .map_err(|error| error.to_string())?
-        .reply()
-        .map_err(|error| error.to_string())?
-        .owner;
-    if owner == x11rb::NONE {
-        return Ok(true);
-    }
-    let window = connection
-        .generate_id()
-        .map_err(|error| error.to_string())?;
-    let root = connection.setup().roots[0].root;
-    connection
-        .create_window(
-            0,
-            window,
-            root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_ONLY,
-            0,
-            &CreateWindowAux::new(),
-        )
-        .map_err(|error| error.to_string())?
-        .check()
-        .map_err(|error| error.to_string())?;
-    struct WindowGuard<'a>(&'a x11rb::rust_connection::RustConnection, u32);
-    impl Drop for WindowGuard<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.destroy_window(self.1);
-            let _ = self.0.flush();
+    Ok(if formats.is_empty() {
+        super::ClipboardSnapshot::Empty
+    } else {
+        super::ClipboardSnapshot::Formats(formats)
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn restore(app: &tauri::AppHandle, formats: &[Format]) -> Result<(), String> {
+    use wl_clipboard_rs::copy::Error;
+    match wayland_restore(formats) {
+        Err(Error::MissingProtocol { .. } | Error::WaylandConnection(_)) => {
+            gtk_restore(app, formats.to_vec())
         }
+        result => result.map_err(|error| error.to_string()),
     }
-    let _guard = WindowGuard(&connection, window);
-    let targets = connection
-        .intern_atom(false, b"TARGETS")
-        .map_err(|error| error.to_string())?
-        .reply()
-        .map_err(|error| error.to_string())?
-        .atom;
-    connection
-        .convert_selection(window, clipboard, targets, targets, x11rb::CURRENT_TIME)
-        .map_err(|error| error.to_string())?
-        .check()
-        .map_err(|error| error.to_string())?;
-    connection.flush().map_err(|error| error.to_string())?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+}
+
+/// Returns None where the compositor has no clipboard protocol for background
+/// apps. GNOME is one of them.
+#[cfg(target_os = "linux")]
+fn wayland_formats(deadline: std::time::Instant) -> Option<Result<Vec<Format>, String>> {
+    use wl_clipboard_rs::paste::{
+        get_contents, get_mime_types_ordered, ClipboardType, Error, MimeType, Seat,
+    };
+    let clipboard = ClipboardType::Regular;
+    let types = match get_mime_types_ordered(clipboard, Seat::Unspecified) {
+        Ok(types) => types,
+        Err(Error::ClipboardEmpty) => Vec::new(),
+        Err(Error::MissingProtocol { .. } | Error::WaylandConnection(_)) => return None,
+        Err(error) => return Some(Err(format!("Could not read the clipboard: {error}"))),
+    };
+    Some(read_formats(formats_to_save(types), |name, limit| {
+        get_contents(clipboard, Seat::Unspecified, MimeType::Specific(name))
+            .map_err(|error| format!("Could not read the clipboard: {error}"))
+            .and_then(|(pipe, _)| read_until(pipe, deadline, limit))
+            .map(Some)
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn read_formats(
+    names: Vec<String>,
+    mut read: impl FnMut(&str, usize) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Vec<Format>, String> {
+    let mut remaining = SNAPSHOT_BYTES;
+    let mut formats = Vec::new();
+    for name in names {
+        let Some(data) = read(&name, remaining)? else {
+            continue;
+        };
+        remaining = remaining
+            .checked_sub(data.len())
+            .ok_or("The clipboard is too large to save.")?;
+        formats.push((name, data));
+    }
+    Ok(formats)
+}
+
+/// GTK talks to the clipboard only on the main thread, and its requests are
+/// asynchronous, so the UI never waits for the app that owns the contents.
+#[cfg(target_os = "linux")]
+fn gtk_request<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    target: &str,
+    deadline: std::time::Instant,
+    read: impl FnOnce(&gtk::SelectionData) -> T + Send + 'static,
+) -> Result<T, String> {
+    use gtk::prelude::DisplayExtManual;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let target = target.to_string();
+    app.run_on_main_thread(move || {
+        // A native Wayland window can read the clipboard only while focused.
+        let on_x11 = gtk::gdk::Display::default().is_some_and(|d| d.backend().is_x11());
+        if on_x11 {
+            gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).request_contents(
+                &gtk::gdk::Atom::intern(&target),
+                move |_, data| {
+                    let _ = sender.send(read(data));
+                },
+            );
+        }
+    })
+    .map_err(|error| error.to_string())?;
+    receiver
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .map_err(|_| "The clipboard could not be read.".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn gtk_formats(
+    app: &tauri::AppHandle,
+    deadline: std::time::Instant,
+) -> Result<Vec<Format>, String> {
+    let targets = gtk_request(app, "TARGETS", deadline, |data| {
+        let targets = data.targets().unwrap_or_default();
+        targets
+            .iter()
+            .map(|target| target.name().to_string())
+            .collect()
+    })?;
+    read_formats(formats_to_save(targets), |name, _| {
+        // Only byte data can be handed back; the rest is X11 bookkeeping.
+        gtk_request(app, name, deadline, |data| {
+            (data.format() == 8 && data.length() >= 0).then(|| data.data())
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn gtk_restore(app: &tauri::AppHandle, formats: Vec<Format>) -> Result<(), String> {
+    use gtk::{TargetEntry, TargetFlags};
+    app.run_on_main_thread(move || {
+        let targets: Vec<_> = formats
+            .iter()
+            .enumerate()
+            .map(|(index, (name, _))| TargetEntry::new(name, TargetFlags::empty(), index as u32))
+            .collect();
+        gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_with_data(
+            &targets,
+            move |_, selection, index| {
+                if let Some((name, data)) = formats.get(index as usize) {
+                    selection.set(&gtk::gdk::Atom::intern(name), 8, data);
+                }
+            },
+        );
+    })
+    .map_err(|error| error.to_string())
+}
+
+/// Apps offer one picture in many encodings and convert on request, which is
+/// slow; PNG alone is enough to bring it back.
+#[cfg(target_os = "linux")]
+fn formats_to_save(types: Vec<String>) -> Vec<String> {
+    let has_png = types.iter().any(|name| name == "image/png");
+    types
+        .into_iter()
+        .filter(|name| {
+            !matches!(
+                name.as_str(),
+                "TARGETS" | "TIMESTAMP" | "MULTIPLE" | "SAVE_TARGETS" | "DELETE" | "COMPOUND_TEXT"
+            )
+        })
+        .filter(|name| !has_png || !name.starts_with("image/") || name == "image/png")
+        .collect()
+}
+
+/// The other end of the pipe is another app, which may never answer.
+#[cfg(target_os = "linux")]
+fn read_until(
+    mut pipe: impl std::io::Read + std::os::fd::AsRawFd,
+    deadline: std::time::Instant,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
     loop {
-        if let Some(Event::SelectionNotify(event)) = connection
-            .poll_for_event()
-            .map_err(|error| error.to_string())?
-        {
-            if event.requestor != window || event.selection != clipboard {
-                continue;
-            }
-            if event.property == x11rb::NONE {
-                return Err(
-                    "Could not inspect clipboard formats; clipboard left untouched.".into(),
-                );
-            }
-            let property = connection
-                .get_property(false, window, targets, AtomEnum::ATOM, 0, 1024)
-                .map_err(|error| error.to_string())?
-                .reply()
-                .map_err(|error| error.to_string())?;
-            if property.bytes_after != 0 {
-                return Err("Too many clipboard formats; clipboard left untouched.".into());
-            }
-            let atoms = property
-                .value32()
-                .ok_or("Invalid clipboard format response")?;
-            let mut types = Vec::new();
-            for atom in atoms {
-                let name = connection
-                    .get_atom_name(atom)
-                    .map_err(|error| error.to_string())?
-                    .reply()
-                    .map_err(|error| error.to_string())?
-                    .name;
-                types.push(String::from_utf8(name).map_err(|error| error.to_string())?);
-            }
-            can_preserve_types(&types)?;
-            return Ok(false);
+        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut poll = libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` is one valid entry and `pipe` keeps its fd open.
+        if unsafe { libc::poll(&mut poll, 1, wait.as_millis() as libc::c_int) } <= 0 {
+            return Err("The clipboard owner did not answer in time.".into());
         }
-        if std::time::Instant::now() >= deadline {
-            return Err("Clipboard format inspection timed out; clipboard left untouched.".into());
+        let count = pipe.read(&mut chunk).map_err(|error| error.to_string())?;
+        if count == 0 {
+            return Ok(data);
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        if data.len() + count > limit {
+            return Err("The clipboard is too large to save.".into());
+        }
+        data.extend_from_slice(&chunk[..count]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_restore(formats: &[Format]) -> Result<(), wl_clipboard_rs::copy::Error> {
+    use wl_clipboard_rs::copy::{MimeSource, MimeType, Options, Source};
+    let sources = formats
+        .iter()
+        .map(|(name, data)| MimeSource {
+            source: Source::Bytes(data.clone().into()),
+            mime_type: MimeType::Specific(name.clone()),
+        })
+        .collect();
+    let mut options = Options::new();
+    options.omit_additional_text_mime_types(true);
+    options.copy_multi(sources)
+}
+
+/// Terminals paste the primary selection on Shift+Insert. Best effort: other
+/// apps read the regular clipboard.
+#[cfg(target_os = "linux")]
+pub fn set_primary_selection(text: &str) {
+    use arboard::{LinuxClipboardKind, SetExtLinux};
+    let result = arboard::Clipboard::new().and_then(|mut clipboard| {
+        clipboard
+            .set()
+            .clipboard(LinuxClipboardKind::Primary)
+            .text(text)
+    });
+    if let Err(error) = result {
+        eprintln!("Could not set the primary selection: {error}");
     }
 }
 
@@ -146,7 +245,7 @@ pub fn is_empty() -> Result<bool, String> {
     Ok(false)
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn can_preserve_types(types: &[String]) -> Result<(), String> {
     let payloads: Vec<&str> = types
         .iter()
@@ -210,14 +309,42 @@ mod format_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
     #[test]
-    #[ignore = "requires a dedicated empty Xvfb clipboard"]
-    fn linux_empty_clipboard_native_probe() {
-        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
-        assert!(is_empty().unwrap());
-        // A failed connection must remain an error, never an empty clipboard.
-        // X11 TCP ports are 6000 + display; keep the display within that range.
-        std::env::set_var("DISPLAY", ":12345");
-        assert!(is_empty().is_err());
+    fn snapshot_keeps_rich_text_and_one_image_encoding() {
+        let kept = |names: &[&str]| formats_to_save(names.iter().map(|n| n.to_string()).collect());
+        assert_eq!(
+            kept(&[
+                "TARGETS",
+                "text/html",
+                "UTF8_STRING",
+                "image/png",
+                "image/bmp"
+            ]),
+            ["text/html", "UTF8_STRING", "image/png"]
+        );
+        assert_eq!(kept(&["image/jpeg"]), ["image/jpeg"]);
+    }
+
+    #[test]
+    fn snapshot_read_gives_up_on_silent_or_oversized_owners() {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let soon = || Instant::now() + Duration::from_millis(50);
+        let (reader, writer) = std::io::pipe().unwrap();
+        assert!(read_until(reader, soon(), 10).unwrap_err().contains("time"));
+        drop(writer);
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"hello").unwrap();
+        drop(writer);
+        assert_eq!(read_until(reader, soon(), 10).unwrap(), b"hello");
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"hello").unwrap();
+        drop(writer);
+        assert!(read_until(reader, soon(), 4).unwrap_err().contains("large"));
     }
 }

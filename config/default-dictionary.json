@@ -1,45 +1,50 @@
 {
   "version": 1,
   "rules": [
-    {
-      "spoken": "next js",
-      "replacement": "Next.js",
-      "enabled": true
-    },
-    {
-      "spoken": "typescript",
-      "replacement": "TypeScript",
-      "enabled": true
-    },
-    {
-      "spoken": "tailwind",
-      "replacement": "Tailwind",
-      "enabled": true
-    },
-    {
-      "spoken": "postgres",
-      "replacement": "PostgreSQL",
-      "enabled": true
-    },
-    {
-      "spoken": "super base",
-      "replacement": "Supabase",
-      "enabled": true
-    },
-    {
-      "spoken": "open router",
-      "replacement": "OpenRouter",
-      "enabled": true
-    },
-    {
-      "spoken": "github actions",
-      "replacement": "GitHub Actions",
-      "enabled": true
-    },
-    {
-      "spoken": "whisper cpp",
-      "replacement": "whisper.cpp",
-      "enabled": true
-    }
+    {"spoken": "next js", "replacement": "Next.js", "enabled": true},
+    {"spoken": "react js", "replacement": "React.js", "enabled": true},
+    {"spoken": "node js", "replacement": "Node.js", "enabled": true},
+    {"spoken": "vue js", "replacement": "Vue.js", "enabled": true},
+    {"spoken": "typescript", "replacement": "TypeScript", "enabled": true},
+    {"spoken": "javascript", "replacement": "JavaScript", "enabled": true},
+    {"spoken": "java script", "replacement": "JavaScript", "enabled": true},
+    {"spoken": "tailwind css", "replacement": "Tailwind CSS", "enabled": true},
+    {"spoken": "eslint", "replacement": "ESLint", "enabled": true},
+    {"spoken": "es lint", "replacement": "ESLint", "enabled": true},
+    {"spoken": "postgres", "replacement": "PostgreSQL", "enabled": true},
+    {"spoken": "post gres", "replacement": "PostgreSQL", "enabled": true},
+    {"spoken": "postgresql", "replacement": "PostgreSQL", "enabled": true},
+    {"spoken": "mysql", "replacement": "MySQL", "enabled": true},
+    {"spoken": "sqlite", "replacement": "SQLite", "enabled": true},
+    {"spoken": "mongodb", "replacement": "MongoDB", "enabled": true},
+    {"spoken": "mongo db", "replacement": "MongoDB", "enabled": true},
+    {"spoken": "supabase", "replacement": "Supabase", "enabled": true},
+    {"spoken": "super base", "replacement": "Supabase", "enabled": true},
+    {"spoken": "vercel", "replacement": "Vercel", "enabled": true},
+    {"spoken": "openai", "replacement": "OpenAI", "enabled": true},
+    {"spoken": "open ai", "replacement": "OpenAI", "enabled": true},
+    {"spoken": "openrouter", "replacement": "OpenRouter", "enabled": true},
+    {"spoken": "open router", "replacement": "OpenRouter", "enabled": true},
+    {"spoken": "github", "replacement": "GitHub", "enabled": true},
+    {"spoken": "git hub", "replacement": "GitHub", "enabled": true},
+    {"spoken": "github actions", "replacement": "GitHub Actions", "enabled": true},
+    {"spoken": "gitlab", "replacement": "GitLab", "enabled": true},
+    {"spoken": "git lab", "replacement": "GitLab", "enabled": true},
+    {"spoken": "vs code", "replacement": "VS Code", "enabled": true},
+    {"spoken": "docker compose", "replacement": "Docker Compose", "enabled": true},
+    {"spoken": "docker file", "replacement": "Dockerfile", "enabled": true},
+    {"spoken": "kubernetes", "replacement": "Kubernetes", "enabled": true},
+    {"spoken": "cube ctl", "replacement": "kubectl", "enabled": true},
+    {"spoken": "fastapi", "replacement": "FastAPI", "enabled": true},
+    {"spoken": "graphql", "replacement": "GraphQL", "enabled": true},
+    {"spoken": "graph ql", "replacement": "GraphQL", "enabled": true},
+    {"spoken": "oauth", "replacement": "OAuth", "enabled": true},
+    {"spoken": "o auth", "replacement": "OAuth", "enabled": true},
+    {"spoken": "jason web token", "replacement": "JSON Web Token", "enabled": true},
+    {"spoken": "numpy", "replacement": "NumPy", "enabled": true},
+    {"spoken": "pytorch", "replacement": "PyTorch", "enabled": true},
+    {"spoken": "pie torch", "replacement": "PyTorch", "enabled": true},
+    {"spoken": "pie test", "replacement": "pytest", "enabled": true},
+    {"spoken": "whisper cpp", "replacement": "whisper.cpp", "enabled": true}
   ]
 }

@@ -45,7 +45,7 @@ for ($round=1; $round -le $Repeats; $round++) {
     }
     $prefix = Join-Path $out "$($variant.Name)-$round"
     $info = [Diagnostics.ProcessStartInfo]::new($cli)
-    foreach ($arg in @('-m',$model,'-f',$AudioPath,'-otxt','-nt','-of',$prefix)) { $info.ArgumentList.Add($arg) }
+    foreach ($arg in @('-m',$model,'-f',$AudioPath,'-otxt','-of',$prefix)) { $info.ArgumentList.Add($arg) }
     if ($variant.Threads) { $info.ArgumentList.Add('-t'); $info.ArgumentList.Add([string]$variant.Threads) }
     if ($variant.Passive) { $info.Environment['OMP_WAIT_POLICY']='PASSIVE' }
     else { $info.Environment.Remove('OMP_WAIT_POLICY') | Out-Null }

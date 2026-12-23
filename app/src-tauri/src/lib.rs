@@ -8,6 +8,7 @@ use std::os::unix::process::CommandExt;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -15,10 +16,10 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread::{self},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tauri::{
     async_runtime,
@@ -36,11 +37,24 @@ mod windows_startup;
 
 use uuid::Uuid;
 
+mod asr;
+mod capture;
+mod desktop_integration;
+mod history;
+mod hotkey;
+mod insertion;
+mod live;
 #[cfg(target_os = "macos")]
 mod macos_paste;
 mod meter;
 mod performance;
+mod pill;
 mod platform_clipboard;
+#[cfg(target_os = "linux")]
+mod portal;
+mod transcript;
+#[cfg(target_os = "linux")]
+mod virtual_keyboard;
 mod whisper_update;
 use performance::{ProcessUsage, TranscriptionMetrics};
 #[cfg(target_os = "windows")]
@@ -74,7 +88,11 @@ const DIAGNOSTICS_CACHE_TTL: Duration = Duration::from_secs(5);
 const PASTE_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(any(not(target_os = "macos"), test))]
 const PASTE_HELPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Shorter recordings are an accidental tap, not speech.
+const MIN_RECORDING: Duration = Duration::from_millis(300);
+const NO_SPEECH_MESSAGE: &str = "No speech was heard.";
 const DEFAULT_TRANSCRIPTION_TIMEOUT_SECONDS: u64 = 900;
+const FAST_MODEL_MAX_AUDIO_MS: u64 = 5_500;
 const MIN_TRANSCRIPTION_TIMEOUT_SECONDS: u64 = 30;
 const MAX_TRANSCRIPTION_TIMEOUT_SECONDS: u64 = 1800;
 
@@ -89,6 +107,15 @@ fn configure_command(command: &mut Command) {
     #[cfg(not(target_os = "windows"))]
     let _ = command;
 }
+
+use asr::*;
+use capture::*;
+use desktop_integration::*;
+use history::*;
+use hotkey::*;
+use insertion::*;
+use live::*;
+use transcript::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -107,6 +134,9 @@ enum VoiceState {
 struct Settings {
     whisper_binary_path: String,
     model_path: String,
+    fast_model_path: String,
+    model_strategy: ModelStrategy,
+    output_mode: OutputMode,
     transcription_timeout_seconds: u64,
     transcription_threads: usize,
     hotkey: String,
@@ -119,6 +149,28 @@ struct Settings {
     history_retention_days: u32,
     pill_always_on_top: bool,
     start_on_login: bool,
+    /// Transcribe finished phrases while the user is still speaking.
+    live_transcription: bool,
+    onboarding_complete: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ModelStrategy {
+    Auto,
+    #[default]
+    BaseOnly,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum OutputMode {
+    Verbatim,
+    #[default]
+    Clean,
+    Polished,
+    Prompt,
+    Terminal,
 }
 
 impl Default for Settings {
@@ -126,6 +178,9 @@ impl Default for Settings {
         Self {
             whisper_binary_path: AUTO_PATH.to_string(),
             model_path: AUTO_PATH.to_string(),
+            fast_model_path: AUTO_PATH.to_string(),
+            model_strategy: ModelStrategy::BaseOnly,
+            output_mode: OutputMode::Clean,
             transcription_timeout_seconds: DEFAULT_TRANSCRIPTION_TIMEOUT_SECONDS,
             transcription_threads: 0,
             hotkey: "Ctrl+Alt+Space".to_string(),
@@ -138,6 +193,8 @@ impl Default for Settings {
             history_retention_days: 0,
             pill_always_on_top: true,
             start_on_login: false,
+            live_transcription: true,
+            onboarding_complete: false,
         }
     }
 }
@@ -195,6 +252,9 @@ enum ClipboardSnapshot {
         width: u32,
         height: u32,
     },
+    /// Every format as offered by the owner.
+    #[cfg(target_os = "linux")]
+    Formats(Vec<(String, Vec<u8>)>),
     Empty,
 }
 
@@ -204,6 +264,7 @@ struct InsertionReport {
     outcome: InsertionOutcome,
     copy_status: String,
     paste_status: String,
+    /// The previous clipboard was saved and goes back once the paste is done.
     clipboard_restored: bool,
     error: Option<String>,
     warning: Option<String>,
@@ -245,6 +306,7 @@ struct DictionaryRule {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppStateSnapshot {
+    desktop_integration: DesktopIntegration,
     whisper_update: whisper_update::Catalog,
     app_version: String,
     voice_state: VoiceState,
@@ -281,8 +343,12 @@ struct RecordingSession {
     stream: Option<Stream>,
     writer_tx: AudioQueue,
     writer_thread: Option<std::thread::JoinHandle<Result<(), String>>>,
+    stream_failed: Arc<AtomicBool>,
     mic_level: Arc<AtomicU32>,
     spectrum: SharedSpectrum,
+    live: Option<LiveTranscriber>,
+    /// Capture ended by itself instead of by the user.
+    interrupted: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -294,6 +360,9 @@ struct RecordingSession {
     recorder_process: Child,
     mic_level: Arc<AtomicU32>,
     spectrum: SharedSpectrum,
+    live: Option<LiveTranscriber>,
+    /// Capture ended by itself instead of by the user.
+    interrupted: bool,
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -361,11 +430,13 @@ struct AppData {
     component_update_cancel: Arc<AtomicBool>,
     settings: Mutex<()>,
     hotkey_capture: AtomicBool,
-    hotkey_down: AtomicBool,
+    hotkey_gate: Mutex<HotkeyGate>,
+    hotkey_input: OnceLock<mpsc::Sender<HotkeyInput>>,
+    desktop: Mutex<DesktopStatus>,
     runtime: Mutex<RuntimeState>,
     diagnostics_cache: Mutex<Option<DiagnosticsCache>>,
-    history: Mutex<()>,
-    insertion: Mutex<()>,
+    history: Mutex<HistoryCache>,
+    insertion: Mutex<Option<PendingRestore>>,
     lifecycle: Mutex<()>,
     shutdown: Arc<AtomicBool>,
     transcription_cancel: Mutex<Option<Arc<AtomicBool>>>,
@@ -387,7 +458,7 @@ fn authorize_window(window: &WebviewWindow, allowed: &[&str]) -> Result<(), Stri
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_app_state(
     app: AppHandle,
     data: tauri::State<AppData>,
@@ -397,36 +468,47 @@ fn get_app_state(
     let mut settings = load_settings(&app)?;
     settings.start_on_login = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
     let dictionary = load_dictionary(&app)?;
-    let history = load_history_for_settings(&app, &settings, &data.history)?;
+    // The pill never shows history, so private text is not sent to it.
+    let history = if window.label() == "main" {
+        load_history_for_settings(&app, &settings, &data.history)?
+    } else {
+        Vec::new()
+    };
+    let last_error = last_runtime_error(&data)?;
+    let diagnostics = cached_diagnostics(&app, &data, &settings, last_error, false)?;
+    let desktop_integration = desktop_integration(&data, &diagnostics, &settings)?;
     let runtime = data.runtime.lock().map_err(|error| error.to_string())?;
-    let recording_started_at = runtime.recording.as_ref().map(|session| session.started_at);
-    let mic_level = runtime
-        .recording
-        .as_ref()
-        .map(|session| session.mic_level.load(Ordering::Relaxed) as f32 / 1000.0)
-        .unwrap_or(runtime.mic_level);
+    let session = runtime.recording.as_ref();
     Ok(AppStateSnapshot {
+        desktop_integration,
         whisper_update: whisper_update::catalog(data.component_update_busy.load(Ordering::Acquire)),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         voice_state: runtime.voice_state.clone(),
-        settings: settings.clone(),
-        diagnostics: cached_diagnostics(&app, &data, &settings, runtime.last_error.clone(), false)?,
+        settings,
+        diagnostics,
         history,
         dictionary,
         last_transcript: runtime.last_transcript.clone(),
         last_error: runtime.last_error.clone(),
-        mic_level,
-        mic_bands: runtime
-            .recording
-            .as_ref()
+        mic_level: session
+            .map(|session| session.mic_level.load(Ordering::Relaxed) as f32 / 1000.0)
+            .unwrap_or(runtime.mic_level),
+        mic_bands: session
             .map(|session| read_spectrum(&session.spectrum))
             .unwrap_or([0.0; BAND_COUNT]),
-        recording_started_at,
+        recording_started_at: session.map(|session| session.started_at),
         last_transcription_metrics: runtime.last_transcription_metrics.clone(),
     })
 }
 
-#[tauri::command]
+/// Diagnostics probe the system, so never collect them under the runtime lock:
+/// the hotkey and the meter need it.
+fn last_runtime_error(data: &AppData) -> Result<Option<String>, String> {
+    let runtime = data.runtime.lock().map_err(|error| error.to_string())?;
+    Ok(runtime.last_error.clone())
+}
+
+#[tauri::command(async)]
 fn refresh_diagnostics(
     app: AppHandle,
     data: tauri::State<AppData>,
@@ -434,11 +516,11 @@ fn refresh_diagnostics(
 ) -> Result<Diagnostics, String> {
     authorize_window(&window, &["main"])?;
     let settings = load_settings(&app)?;
-    let runtime = data.runtime.lock().map_err(|error| error.to_string())?;
-    cached_diagnostics(&app, &data, &settings, runtime.last_error.clone(), true)
+    let last_error = last_runtime_error(&data)?;
+    cached_diagnostics(&app, &data, &settings, last_error, true)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_diagnostics_report(
     app: AppHandle,
     data: tauri::State<AppData>,
@@ -447,15 +529,14 @@ fn get_diagnostics_report(
 ) -> Result<DiagnosticsReport, String> {
     authorize_window(&window, &["main"])?;
     let settings = load_settings(&app)?;
-    let runtime = data.runtime.lock().map_err(|error| error.to_string())?;
-    let diagnostics =
-        cached_diagnostics(&app, &data, &settings, runtime.last_error.clone(), false)?;
+    let last_error = last_runtime_error(&data)?;
+    let diagnostics = cached_diagnostics(&app, &data, &settings, last_error, false)?;
     Ok(DiagnosticsReport {
         report: format_diagnostics_report(&diagnostics, &updater_status),
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn copy_diagnostics_report(
     app: AppHandle,
     data: tauri::State<AppData>,
@@ -464,23 +545,28 @@ fn copy_diagnostics_report(
 ) -> Result<(), String> {
     authorize_window(&window, &["main"])?;
     let settings = load_settings(&app)?;
-    let runtime = data.runtime.lock().map_err(|error| error.to_string())?;
-    let diagnostics =
-        cached_diagnostics(&app, &data, &settings, runtime.last_error.clone(), false)?;
+    let last_error = last_runtime_error(&data)?;
+    let diagnostics = cached_diagnostics(&app, &data, &settings, last_error, false)?;
     let mut report = format_diagnostics_report(&diagnostics, &updater_status);
-    if let Some(metrics) = runtime.last_transcription_metrics.as_ref() {
+    let metrics = data
+        .runtime
+        .lock()
+        .map_err(|error| error.to_string())?
+        .last_transcription_metrics
+        .clone();
+    if let Some(metrics) = metrics {
         report.push_str(&format!(
             "last_transcription_metrics: {}\n",
-            serde_json::to_string(metrics).map_err(|e| e.to_string())?
+            serde_json::to_string(&metrics).map_err(|e| e.to_string())?
         ));
     }
-    drop(runtime);
-    with_insertion_lock(&data.insertion, || {
+    with_insertion_lock(&data.insertion, |pending| {
+        *pending = None;
         copy_to_clipboard(&app, &report).map(|_| ())
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_settings(
     app: AppHandle,
     data: tauri::State<AppData>,
@@ -506,6 +592,9 @@ fn save_settings(
     }
     if settings.model_path != previous.model_path {
         settings.model_path = validate_engine_setting(&settings.model_path, true)?;
+    }
+    if settings.fast_model_path != previous.fast_model_path {
+        settings.fast_model_path = validate_engine_setting(&settings.fast_model_path, true)?;
     }
     parse_hotkey(&settings.hotkey)?;
     let current_autostart = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
@@ -567,6 +656,13 @@ fn save_settings(
                 rollback_errors.join("; ")
             )
         });
+    }
+    if settings.max_history_entries != previous.max_history_entries
+        || settings.history_retention_days != previous.history_retention_days
+    {
+        if let Err(error) = purge_history(&app, &data.history, &settings) {
+            eprintln!("Could not remove expired history: {error}");
+        }
     }
     emit_state_changed(&app);
     Ok(settings)
@@ -885,6 +981,10 @@ fn prepare_recording_session(app: &AppHandle) -> Result<RecordingSession, String
         }
         session
     };
+    let mut session = session;
+    if settings.live_transcription {
+        session.live = Some(LiveTranscriber::start(settings, session.audio_path.clone()));
+    }
     Ok(session)
 }
 
@@ -902,6 +1002,7 @@ async fn stop_recording_impl(
     app: AppHandle,
     data: tauri::State<'_, AppData>,
 ) -> Result<(), String> {
+    let stop_started = Instant::now();
     let lifecycle = data.lifecycle.lock().map_err(|error| error.to_string())?;
     if data.shutdown.load(Ordering::Acquire) {
         return Err("VibeVoice is shutting down.".to_string());
@@ -929,6 +1030,11 @@ async fn stop_recording_impl(
         match runtime.recording.take() {
             Some(session) => {
                 runtime.preparing_generation = None;
+                if session.started.elapsed() < MIN_RECORDING {
+                    drop(runtime);
+                    discard_session(&app, &data, session);
+                    return Ok(());
+                }
                 runtime.voice_state = VoiceState::Processing;
                 session
             }
@@ -954,6 +1060,7 @@ async fn stop_recording_impl(
             &mut session,
             &transcription_cancel,
             &shutdown,
+            stop_started,
         );
         cleanup_recording_artifacts(&session);
         if let Err(error) = result {
@@ -969,7 +1076,13 @@ async fn stop_recording_impl(
                 return;
             }
             let state = app_handle.state::<AppData>();
-            let _ = set_runtime_error(&state, &error);
+            if error == NO_SPEECH_MESSAGE {
+                if let Ok(mut runtime) = state.runtime.lock() {
+                    set_ready(&mut runtime, Some(error));
+                }
+            } else {
+                let _ = set_runtime_error(&state, &error);
+            }
             emit_state_changed(&app_handle);
         }
         if let Ok(mut current) = app_handle.state::<AppData>().transcription_cancel.lock() {
@@ -984,6 +1097,46 @@ async fn stop_recording_impl(
     track_thread(&data.worker_threads, worker);
     drop(lifecycle);
     emit_state_changed(&app);
+    Ok(())
+}
+
+fn set_ready(runtime: &mut RuntimeState, message: Option<String>) {
+    runtime.voice_state = VoiceState::Ready;
+    runtime.last_error = message;
+    runtime.mic_level = 0.0;
+}
+
+/// Ends a recording without transcribing it. The recorder may take a moment to
+/// stop, so that happens in the background while the app is already Ready.
+fn discard_session(app: &AppHandle, data: &AppData, mut session: RecordingSession) {
+    if let Ok(mut runtime) = data.runtime.lock() {
+        set_ready(&mut runtime, None);
+    }
+    let worker = thread::spawn(move || shutdown_recording_session(&mut session));
+    track_thread(&data.worker_threads, worker);
+    emit_state_changed(app);
+}
+
+#[tauri::command]
+async fn cancel_recording(
+    app: AppHandle,
+    data: tauri::State<'_, AppData>,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    authorize_window(&window, &["main", "pill"])?;
+    let _lifecycle = data.lifecycle.lock().map_err(|error| error.to_string())?;
+    let session = {
+        let mut runtime = data.runtime.lock().map_err(|error| error.to_string())?;
+        if cancel_preparation_for_stop(&mut runtime).is_some() {
+            drop(runtime);
+            emit_state_changed(&app);
+            return Ok(());
+        }
+        runtime.recording.take()
+    };
+    if let Some(session) = session {
+        discard_session(&app, &data, session);
+    }
     Ok(())
 }
 
@@ -1050,34 +1203,45 @@ fn finish_recording(
     session: &mut RecordingSession,
     transcription_cancel: &AtomicBool,
     shutdown: &AtomicBool,
+    stop_started: Instant,
 ) -> Result<HistoryItem, String> {
+    let preprocessing_started = Instant::now();
     stop_audio_capture(session)?;
+    #[cfg(target_os = "linux")]
+    if session.interrupted {
+        salvage_interrupted_audio(&session.audio_path)?;
+    }
     let audio_ms = recording_audio_duration_ms(&session.audio_path)?;
     validate_recording_audio(&session.audio_path)?;
+    let preprocessing_ms = preprocessing_started.elapsed().as_millis() as u64;
     if shutdown.load(Ordering::Acquire) {
         return Err("Recording cancelled during shutdown.".to_string());
     }
     let settings = load_settings(&app)?;
-    let dictionary = load_dictionary(&app)?;
-    let (raw_transcript, mut metrics) = transcribe(
+    let dictionary = with_built_in_rules(load_dictionary(&app)?);
+    let (raw_transcript, mut metrics) = transcribe_recording(
         &settings,
+        session.live.take(),
         &session.audio_path,
         &session.output_prefix,
+        audio_ms,
         transcription_cancel,
         shutdown,
     )?;
     metrics.audio_ms = audio_ms;
     metrics.session_ms = session.started.elapsed().as_millis() as u64;
+    metrics.preprocessing_ms = preprocessing_ms;
+    let postprocess_started = Instant::now();
+    let final_transcript = prepare_transcript(&raw_transcript, &settings, &dictionary);
+    metrics.postprocess_ms = postprocess_started.elapsed().as_millis() as u64;
     app.state::<AppData>()
         .runtime
         .lock()
         .map_err(|e| e.to_string())?
-        .last_transcription_metrics = Some(metrics);
-    let final_transcript = prepare_transcript(&raw_transcript, &settings, &dictionary);
+        .last_transcription_metrics = Some(metrics.clone());
 
     if final_transcript.is_empty() {
-        let message = "Whisper returned an empty transcript.".to_string();
-        return Err(message);
+        return Err(NO_SPEECH_MESSAGE.to_string());
     }
 
     if shutdown.load(Ordering::Acquire) {
@@ -1089,13 +1253,19 @@ fn finish_recording(
     // Cancel reports that transcription is no longer cancellable; a Cancel
     // acknowledged before this boundary prevents clipboard/paste side effects.
     claim_transcription_result(&data.transcription_cancel, transcription_cancel, shutdown)?;
+    let insertion_started = Instant::now();
+    let should_paste = settings.auto_paste
+        && may_auto_paste(settings.output_mode)
+        && !(settings.onboarding_complete && is_main_window_focused(&app));
     let insertion_report = coordinate_insertion(
         &app,
         &data,
         &final_transcript,
-        settings.clipboard_fallback,
-        settings.auto_paste,
+        settings.clipboard_fallback || settings.auto_paste,
+        should_paste,
     );
+    metrics.insertion_ms = insertion_started.elapsed().as_millis() as u64;
+    metrics.stop_to_insert_ms = stop_started.elapsed().as_millis() as u64;
     let action_status = insert_action_status(&insertion_report);
     let mut item = HistoryItem {
         id: Uuid::new_v4().to_string(),
@@ -1122,13 +1292,17 @@ fn finish_recording(
         .runtime
         .lock()
         .map_err(|lock_error| lock_error.to_string())?;
+    runtime.last_transcription_metrics = Some(metrics);
     runtime.voice_state = voice_state_for_insertion_report(&insertion_report);
     runtime.last_transcript = Some(final_transcript);
     runtime.last_error = insertion_report
         .error
         .clone()
         .or(insertion_report.warning.clone())
-        .or(history_error);
+        .or(history_error)
+        .or(session
+            .interrupted
+            .then(|| "The microphone stopped early. Only the audio before that was used.".into()));
     runtime.mic_level = 0.0;
     drop(runtime);
     emit_state_changed(&app);
@@ -1156,13 +1330,14 @@ async fn copy_text(
     data: tauri::State<'_, AppData>,
     window: WebviewWindow,
 ) -> Result<(), String> {
-    authorize_window(&window, &["main"])?;
+    authorize_window(&window, &["main", "pill"])?;
     let _lifecycle = data.lifecycle.lock().map_err(|error| error.to_string())?;
     manual_output_allowed(
         &*data.runtime.lock().map_err(|error| error.to_string())?,
         &data.shutdown,
     )?;
-    with_insertion_lock(&data.insertion, || {
+    with_insertion_lock(&data.insertion, |pending| {
+        *pending = None;
         copy_to_clipboard(&app, &text)?;
         let mut runtime = data.runtime.lock().map_err(|error| error.to_string())?;
         runtime.voice_state = VoiceState::Copied;
@@ -1230,6 +1405,41 @@ fn delete_history_item(
             .filter(|item| item.id != id)
             .collect();
         write_history(&path, &history)
+    })
+}
+
+#[tauri::command]
+fn update_history_item(
+    app: AppHandle,
+    data: tauri::State<AppData>,
+    id: String,
+    text: String,
+    window: WebviewWindow,
+) -> Result<HistoryItem, String> {
+    authorize_window(&window, &["main"])?;
+    with_history_lock(&data.history, || {
+        edit_history_item(&history_path(&app)?, &id, |_| text)
+    })
+}
+
+#[tauri::command]
+fn reprocess_history_item(
+    app: AppHandle,
+    data: tauri::State<AppData>,
+    id: String,
+    output_mode: OutputMode,
+    window: WebviewWindow,
+) -> Result<HistoryItem, String> {
+    authorize_window(&window, &["main"])?;
+    let settings = Settings {
+        output_mode,
+        ..load_settings(&app)?
+    };
+    let dictionary = with_built_in_rules(load_dictionary(&app)?);
+    with_history_lock(&data.history, || {
+        edit_history_item(&history_path(&app)?, &id, |item| {
+            prepare_transcript(&item.raw_transcript, &settings, &dictionary)
+        })
     })
 }
 
@@ -1354,7 +1564,7 @@ async fn update_whisper_component(
     window: WebviewWindow,
 ) -> Result<String, String> {
     authorize_window(&window, &["main"])?;
-    if component != "model" && component != "engine" {
+    if component != "model" && component != "fast_model" && component != "engine" {
         return Err("Unknown Whisper component.".into());
     }
     let lease = {
@@ -1379,14 +1589,17 @@ async fn update_whisper_component(
             let root = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("whisper-components");
             let settings = load_settings(&app)?;
             let previous_model = resolve_engine_paths(&settings).ok().map(|paths| paths.model);
+            let previous_fast_model = explicit_path(&settings.fast_model_path);
             let mut staged = None;
             let updated_path = if component == "model" {
                 whisper_update::ensure_model(&root, previous_model.as_deref(), notify, cancel, shutdown)?
+            } else if component == "fast_model" {
+                whisper_update::ensure_fast_model(&root, previous_fast_model.as_deref(), notify, cancel, shutdown)?
             } else {
                 let engine = whisper_update::stage_engine(&root, notify, cancel, shutdown)?;
                 let mut command = Command::new(&engine.binary);
                 command.arg("--help").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                let (status, _) = run_process_with_deadline_measured(&mut command, Duration::from_secs(15), cancel, shutdown)?;
+                let (status, _) = run_process_with_deadline_measured(&mut command, TimeBudget::starting_now(Duration::from_secs(15)), cancel, shutdown)?;
                 if !status.success() { return Err(format!("The new engine could not start ({status}). Your previous engine is preserved.")); }
                 let binary = engine.binary.clone(); staged = Some(engine); binary
             };
@@ -1398,6 +1611,7 @@ async fn update_whisper_component(
             components_idle(&*data.runtime.lock().map_err(|e| e.to_string())?)?;
             let mut settings = load_settings(&app)?;
             if component == "model" { settings.model_path = updated_path.display().to_string(); }
+            else if component == "fast_model" { settings.fast_model_path = updated_path.display().to_string(); }
             else {
                 settings.whisper_binary_path = updated_path.display().to_string();
                 if explicit_path(&settings.model_path).is_none() {
@@ -1411,6 +1625,8 @@ async fn update_whisper_component(
             if let Some(engine) = staged.as_mut() { engine.activate(); }
             Ok(if component == "model" {
                 "base.en model is verified and up to date. The verified model is active.".to_string()
+            } else if component == "fast_model" {
+                "tiny.en short-utterance model is verified. Auto mode will use it for recordings up to 5.5 seconds.".to_string()
             } else {
                 format!("Whisper {} is installed and active. Your previous engine is preserved.", whisper_update::ENGINE_VERSION)
             })
@@ -1485,7 +1701,7 @@ fn trusted_setup_script_path(app: &AppHandle, script: &Path) -> Result<PathBuf, 
     Err("Setup script is outside trusted app paths.".to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn run_setup_script(
     app: AppHandle,
     data: tauri::State<AppData>,
@@ -1535,27 +1751,7 @@ fn run_setup_script(
 #[tauri::command]
 async fn show_main_window(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
     authorize_window(&window, &["pill", "main"])?;
-    if let Some(window) = app.get_webview_window("main") {
-        // Window exists – just show and focus it
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    } else {
-        // Window was fully closed; re-create it from the config
-        tauri::WebviewWindowBuilder::from_config(
-            &app,
-            app.config()
-                .app
-                .windows
-                .iter()
-                .find(|w| w.label == "main")
-                .ok_or_else(|| "Main window config not found".to_string())?,
-        )
-        .map_err(|e| e.to_string())?
-        .build()
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    open_main_window(&app)
 }
 
 #[tauri::command]
@@ -1628,106 +1824,7 @@ fn load_settings(app: &AppHandle) -> Result<Settings, String> {
 }
 
 fn load_dictionary(app: &AppHandle) -> Result<Vec<DictionaryRule>, String> {
-    let path = dictionary_path(app)?;
-    if path.exists() {
-        read_json_or_default(path)
-    } else {
-        let defaults = default_dictionary();
-        write_json(path, &defaults)?;
-        Ok(defaults)
-    }
-}
-
-fn with_history_lock<T>(
-    history_lock: &Mutex<()>,
-    operation: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    let _guard = history_lock.lock().map_err(|error| error.to_string())?;
-    operation()
-}
-
-fn load_history_for_settings(
-    app: &AppHandle,
-    settings: &Settings,
-    history_lock: &Mutex<()>,
-) -> Result<Vec<HistoryItem>, String> {
-    with_history_lock(history_lock, || {
-        load_history_for_settings_unlocked(app, settings)
-    })
-}
-
-fn load_history_for_settings_unlocked(
-    app: &AppHandle,
-    settings: &Settings,
-) -> Result<Vec<HistoryItem>, String> {
-    let path = history_path(app)?;
-    let history = read_history_with_recovery(&path)?;
-    let original_len = history.len();
-    let history = apply_history_retention(history, settings, Utc::now());
-    if history.len() != original_len {
-        write_history(&path, &history)?;
-    }
-    Ok(history)
-}
-
-fn append_history(
-    app: &AppHandle,
-    history_lock: &Mutex<()>,
-    item: HistoryItem,
-) -> Result<(), String> {
-    let settings = load_settings(app)?;
-    with_history_lock(history_lock, || {
-        let path = history_path(app)?;
-        let mut history = read_history_with_recovery(&path)?;
-        history.insert(0, item);
-        let history = apply_history_retention(history, &settings, Utc::now());
-        write_history(&path, &history)
-    })
-}
-
-fn apply_history_retention(
-    mut history: Vec<HistoryItem>,
-    settings: &Settings,
-    now: DateTime<Utc>,
-) -> Vec<HistoryItem> {
-    history.sort_by_key(|item| std::cmp::Reverse(item.created_at));
-    if settings.history_retention_days > 0 {
-        let cutoff = now - ChronoDuration::days(settings.history_retention_days as i64);
-        history.retain(|item| item.created_at >= cutoff);
-    }
-    history.truncate(history_limit(settings));
-    history
-}
-
-fn history_limit(settings: &Settings) -> usize {
-    settings.max_history_entries.clamp(1, MAX_HISTORY_ENTRIES)
-}
-
-fn history_as_markdown(history: &[HistoryItem]) -> String {
-    let mut output = String::from("# VibeVoice History Export\n\n");
-    for item in history {
-        output.push_str(&format!("## {}\n\n", item.created_at.to_rfc3339()));
-        output.push_str(&format!("- Insert status: `{}`\n", item.insert_status));
-        output.push_str(&format!(
-            "- Duration: {}\n",
-            item.duration_ms
-                .map(|duration| format!("{duration} ms"))
-                .unwrap_or_else(|| "not recorded".to_string())
-        ));
-        output.push_str(&format!(
-            "- Error: {}\n\n",
-            item.error.as_deref().unwrap_or("none")
-        ));
-        output.push_str("### Final transcript\n\n");
-        output.push_str(&item.final_transcript);
-        output.push_str("\n\n");
-        if !item.raw_transcript.trim().is_empty() && item.raw_transcript != item.final_transcript {
-            output.push_str("### Raw transcript\n\n");
-            output.push_str(&item.raw_transcript);
-            output.push_str("\n\n");
-        }
-    }
-    output
+    read_json_or_default(dictionary_path(app)?).map(own_rules)
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -1818,107 +1915,6 @@ where
     }
 }
 
-fn history_backup_path(path: &Path) -> PathBuf {
-    path.with_extension("json.bak")
-}
-
-fn read_history_file(path: &Path) -> Result<Option<Vec<HistoryItem>>, String> {
-    match fs::read_to_string(path) {
-        Ok(content) => serde_json::from_str(&content)
-            .map(Some)
-            .map_err(|error| format!("Could not parse {}: {error}", path.display())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("Could not read {}: {error}", path.display())),
-    }
-}
-
-fn preserve_corrupt_history(path: &Path) -> Result<PathBuf, String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let preserved = parent.join(format!(
-        "history.corrupt-{}-{}.json",
-        Utc::now().format("%Y%m%d-%H%M%S%.3f"),
-        Uuid::new_v4()
-    ));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| -> io::Result<()> {
-        let mut source = fs::File::open(path)?;
-        let mut destination = options.open(&preserved)?;
-        io::copy(&mut source, &mut destination)?;
-        destination.sync_all()
-    })();
-    result
-        .map(|_| preserved)
-        .map_err(|error| format!("Could not preserve corrupt history: {error}"))
-}
-
-/// Returns true only for the exact `history.corrupt-*.json` recovery
-/// contract: same directory as `history.json`, regular files whose name
-/// starts with `history.corrupt-` and ends with `.json`. Unrelated files
-/// (different prefix/suffix, subdirectories, symlinks to elsewhere) never
-/// match.
-fn is_corrupt_history_copy(file_name: &str) -> bool {
-    file_name.starts_with("history.corrupt-") && file_name.ends_with(".json")
-}
-
-fn remove_corrupt_history_copies(path: &Path) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let entries =
-        fs::read_dir(parent).map_err(|error| format!("Could not list history dir: {error}"))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("Could not read history dir: {error}"))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|error| format!("Could not inspect history entry: {error}"))?;
-        if !file_type.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if is_corrupt_history_copy(&name) {
-            fs::remove_file(entry.path()).map_err(|error| {
-                format!(
-                    "Could not remove corrupt history copy {}: {error}",
-                    entry.path().display()
-                )
-            })?;
-        }
-    }
-    Ok(())
-}
-
-fn read_history_with_recovery(path: &Path) -> Result<Vec<HistoryItem>, String> {
-    match read_history_file(path) {
-        Ok(Some(history)) => return Ok(history),
-        Ok(None) => {}
-        Err(error) => match preserve_corrupt_history(path) {
-            Ok(preserved) => eprintln!(
-                "{error}. Preserved the unreadable file at {}.",
-                preserved.display()
-            ),
-            Err(preserve_error) => eprintln!("{error}. {preserve_error}"),
-        },
-    }
-
-    let backup = history_backup_path(path);
-    match read_history_file(&backup) {
-        Ok(Some(history)) => {
-            write_history(path, &history)?;
-            return Ok(history);
-        }
-        Ok(None) => {}
-        Err(error) => eprintln!("{error}. Starting with an empty history."),
-    }
-
-    let history = Vec::new();
-    write_history(path, &history)?;
-    Ok(history)
-}
-
 fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         prepare_private_directory(parent)?;
@@ -1991,13 +1987,14 @@ fn diagnostics(app: &AppHandle, settings: &Settings, last_error: Option<String>)
     let setup_script = setup_script_path(app);
     let setup_available = setup_execution_enabled() && setup_script.is_some();
     Diagnostics {
-        whisper_found: resolved
-            .as_ref()
-            .is_some_and(|paths| paths.whisper_binary.is_file()),
+        whisper_found: resolved.as_ref().map_or_else(
+            || installed_whisper_binary().is_some(),
+            |paths| paths.whisper_binary.is_file(),
+        ),
         model_found: resolved.as_ref().is_some_and(|paths| paths.model.is_file()),
         mic_available: default_input_device_available(),
         clipboard_tool: clipboard_tool_name(),
-        paste_tool: paste_tool_name(),
+        paste_tool: paste_tool_name(app),
         whisper_path: resolved
             .as_ref()
             .map(|paths| paths.whisper_binary.display().to_string()),
@@ -2125,182 +2122,6 @@ fn ensure_engine_ready(settings: &Settings) -> Result<(), String> {
     Ok(())
 }
 
-fn transcribe(
-    settings: &Settings,
-    audio_path: &Path,
-    output_prefix: &Path,
-    cancel: &AtomicBool,
-    shutdown: &AtomicBool,
-) -> Result<(String, TranscriptionMetrics), String> {
-    let paths = resolve_engine_paths(settings)?;
-    let mut command = Command::new(paths.whisper_binary);
-    let available = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let threads = performance::thread_count(settings.transcription_threads, available);
-    command
-        // Request sleeping workers on OpenMP runtimes that support this hint.
-        // Keep the model, beam search and fallback behavior unchanged.
-        .env("OMP_WAIT_POLICY", "PASSIVE")
-        .arg("-t")
-        .arg(threads.to_string())
-        .arg("-m")
-        .arg(paths.model)
-        .arg("-f")
-        .arg(audio_path)
-        .args(["-otxt", "-nt", "-np"])
-        .arg("-of")
-        .arg(output_prefix)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let started = Instant::now();
-    let (status, usage) = run_process_with_deadline_measured(
-        &mut command,
-        Duration::from_secs(settings.transcription_timeout_seconds.clamp(
-            MIN_TRANSCRIPTION_TIMEOUT_SECONDS,
-            MAX_TRANSCRIPTION_TIMEOUT_SECONDS,
-        )),
-        cancel,
-        shutdown,
-    )?;
-    if !status.success() {
-        return Err(format!("Transcription failed with status {status}"));
-    }
-    let transcript = fs::read_to_string(output_prefix.with_extension("txt"))
-        .map_err(|error| format!("Transcript file missing: {error}"))?;
-    let transcription_ms = started.elapsed().as_millis() as u64;
-    Ok((
-        transcript,
-        TranscriptionMetrics {
-            audio_ms: 0,
-            transcription_ms,
-            session_ms: 0,
-            threads,
-            cpu_time_ms: usage.cpu_time_ms,
-            average_cpu_percent: performance::cpu_percent(
-                usage.cpu_time_ms,
-                transcription_ms,
-                available,
-            ),
-            peak_memory_mb: usage.peak_memory_mb,
-        },
-    ))
-}
-
-fn configure_process_group(command: &mut Command) {
-    #[cfg(unix)]
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-}
-
-#[cfg(all(test, unix))]
-fn run_process_with_deadline(
-    command: &mut Command,
-    timeout: Duration,
-    cancel: &AtomicBool,
-    shutdown: &AtomicBool,
-) -> Result<ExitStatus, String> {
-    run_process_with_deadline_measured(command, timeout, cancel, shutdown).map(|(status, _)| status)
-}
-
-fn run_process_with_deadline_measured(
-    command: &mut Command,
-    timeout: Duration,
-    cancel: &AtomicBool,
-    shutdown: &AtomicBool,
-) -> Result<(ExitStatus, ProcessUsage), String> {
-    if shutdown.load(Ordering::Acquire) || cancel.load(Ordering::Relaxed) {
-        return Err("Transcription cancelled.".to_string());
-    }
-    configure_process_group(command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("Transcription failed to start: {error}"))?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        if cancel.load(Ordering::Relaxed) || shutdown.load(Ordering::Acquire) {
-            let cleanup = terminate_process_tree(&mut child);
-            return Err(process_stop_message("Transcription cancelled.", cleanup));
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok((status, performance::process_usage(&child))),
-            Ok(None) if Instant::now() >= deadline => {
-                let message = format!(
-                    "Transcription timed out after {} seconds.",
-                    timeout.as_secs()
-                );
-                let cleanup = terminate_process_tree(&mut child);
-                return Err(process_stop_message(&message, cleanup));
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(error) => {
-                let cleanup = terminate_process_tree(&mut child);
-                return Err(process_stop_message(
-                    &format!("Transcription status check failed: {error}"),
-                    cleanup,
-                ));
-            }
-        }
-    }
-}
-
-fn process_stop_message(message: &str, cleanup: Option<String>) -> String {
-    cleanup.map_or_else(|| message.to_string(), |error| format!("{message} {error}"))
-}
-
-fn terminate_process_tree(child: &mut Child) -> Option<String> {
-    let mut errors = Vec::new();
-
-    #[cfg(unix)]
-    {
-        let process_group = -(child.id() as i32);
-        if unsafe { libc::kill(process_group, libc::SIGKILL) } != 0 {
-            errors.push(format!(
-                "could not stop process group: {}",
-                io::Error::last_os_error()
-            ));
-            if let Err(error) = child.kill() {
-                errors.push(format!("could not stop process: {error}"));
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        let pid = child.id().to_string();
-        let mut taskkill = Command::new("taskkill");
-        configure_command(&mut taskkill);
-        match taskkill.args(["/PID", &pid, "/T", "/F"]).status() {
-            Ok(status) if status.success() => {}
-            Ok(status) => errors.push(format!("taskkill exited with status {status}")),
-            Err(error) => errors.push(format!("could not stop process tree: {error}")),
-        }
-        if let Err(error) = child.kill() {
-            errors.push(format!("could not stop process: {error}"));
-        }
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    if let Err(error) = child.kill() {
-        errors.push(format!("could not stop process: {error}"));
-    }
-
-    if let Err(error) = child.wait() {
-        errors.push(format!("could not reap process: {error}"));
-    }
-    (!errors.is_empty()).then(|| errors.join("; "))
-}
-
 fn resolve_engine_paths(settings: &Settings) -> Result<EnginePaths, String> {
     resolve_engine_paths_with_candidates(settings, &candidate_engine_roots())
 }
@@ -2348,6 +2169,7 @@ fn resolve_engine_paths_with_candidates(
                 .as_ref()
                 .map(|paths| paths.whisper_binary.clone())
         })
+        .or_else(installed_whisper_binary)
         .ok_or_else(|| "Whisper binary not found. Run setup to install whisper.cpp.".to_string())?;
     let model = model_explicit
         .or_else(|| model_near_binary(&whisper_binary))
@@ -2358,6 +2180,15 @@ fn resolve_engine_paths_with_candidates(
         whisper_binary,
         model,
     })
+}
+
+/// A package manager's whisper-cli, which comes without a model beside it.
+/// Fixed folders, because apps opened from the Finder do not get the shell PATH.
+fn installed_whisper_binary() -> Option<PathBuf> {
+    ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+        .iter()
+        .map(|folder| Path::new(folder).join(executable_name("whisper-cli")))
+        .find(|binary| binary.is_file())
 }
 
 fn explicit_path(value: &str) -> Option<PathBuf> {
@@ -2669,890 +2500,6 @@ fn cleanup_stale_recording_artifacts() -> Result<(), String> {
     cleanup_recording_outputs_in(&prepare_temp_workspace()?)
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn default_input_device_available() -> bool {
-    cpal::default_host().default_input_device().is_some()
-}
-
-#[cfg(target_os = "linux")]
-fn default_input_device_available() -> bool {
-    recorder_command().is_some()
-}
-
-fn start_audio_capture(
-    audio_path: PathBuf,
-    output_prefix: PathBuf,
-) -> Result<RecordingSession, String> {
-    start_audio_capture_impl(audio_path, output_prefix)
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn start_audio_capture_impl(
-    audio_path: PathBuf,
-    output_prefix: PathBuf,
-) -> Result<RecordingSession, String> {
-    let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or_else(|| "No default microphone input device found.".to_string())?;
-    let supported_config = device
-        .default_input_config()
-        .map_err(|error| format!("Microphone config unavailable: {error}"))?;
-    let sample_format = supported_config.sample_format();
-    let config: cpal::StreamConfig = supported_config.into();
-    let channels = config.channels as usize;
-    let sample_rate = config.sample_rate.0;
-    let mic_level = Arc::new(AtomicU32::new(0));
-    let spectrum = empty_spectrum();
-    let writer_spectrum = Arc::clone(&spectrum);
-    let (writer_tx, writer_rx) = AudioQueue::new(64);
-    let writer_failed = writer_tx.failed_flag();
-    let writer_path = audio_path.clone();
-    let writer_thread = thread::spawn(move || -> Result<(), String> {
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut writer = hound::WavWriter::create(&writer_path, spec)
-            .map_err(|error| format!("Could not create WAV file: {error}"))?;
-        let mut analyzer = SpectrumAnalyzer::new(sample_rate, writer_spectrum);
-        while let Ok(message) = writer_rx.recv() {
-            match message {
-                AudioWriterMessage::Samples(samples) => {
-                    for &sample in &samples {
-                        writer
-                            .write_sample(sample)
-                            .map_err(|error| format!("Could not write WAV sample: {error}"))?;
-                    }
-                    analyzer.push(&samples);
-                }
-                AudioWriterMessage::Stop => break,
-            }
-        }
-        writer
-            .finalize()
-            .map_err(|error| format!("Could not finalize WAV file: {error}"))?;
-        if writer_failed.load(Ordering::Acquire) {
-            return Err("Recording could not keep up with storage. Audio was incomplete; please record again.".into());
-        }
-        Ok(())
-    });
-
-    let stream_result = match sample_format {
-        SampleFormat::F32 => {
-            let stream_tx = writer_tx.clone();
-            let stream_level = Arc::clone(&mic_level);
-            device.build_input_stream(
-                &config,
-                move |data: &[f32], _| {
-                    write_mono_samples(data, channels, &stream_tx, &stream_level, f32_to_i16)
-                },
-                audio_stream_error_impl,
-                None,
-            )
-        }
-        SampleFormat::I16 => {
-            let stream_tx = writer_tx.clone();
-            let stream_level = Arc::clone(&mic_level);
-            device.build_input_stream(
-                &config,
-                move |data: &[i16], _| {
-                    write_mono_samples(data, channels, &stream_tx, &stream_level, |sample| sample)
-                },
-                audio_stream_error_impl,
-                None,
-            )
-        }
-        SampleFormat::U16 => {
-            let stream_tx = writer_tx.clone();
-            let stream_level = Arc::clone(&mic_level);
-            device.build_input_stream(
-                &config,
-                move |data: &[u16], _| {
-                    write_mono_samples(data, channels, &stream_tx, &stream_level, u16_to_i16)
-                },
-                audio_stream_error_impl,
-                None,
-            )
-        }
-        _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
-    };
-    let stream = match stream_result {
-        Ok(stream) => stream,
-        Err(error) => {
-            writer_tx.stop();
-            let _ = writer_thread.join();
-            let _ = fs::remove_file(&audio_path);
-            return Err(format!(
-                "Could not open microphone stream ({sample_format:?}): {error}"
-            ));
-        }
-    };
-
-    Ok(RecordingSession {
-        audio_path,
-        output_prefix,
-        started: Instant::now(),
-        started_at: Utc::now(),
-        stream: Some(stream),
-        writer_tx,
-        writer_thread: Some(writer_thread),
-        mic_level,
-        spectrum,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn start_audio_capture_impl(
-    audio_path: PathBuf,
-    output_prefix: PathBuf,
-) -> Result<RecordingSession, String> {
-    let (command, args) = recorder_command().ok_or_else(|| {
-        "No supported Linux audio recorder found. Install pw-record, arecord, or ffmpeg."
-            .to_string()
-    })?;
-    let mut recorder = Command::new(command);
-    configure_command(&mut recorder);
-    // Isolate the recorder in its own process group (#51) so shutdown can
-    // terminate the whole tree (recorder plus any grandchildren) without
-    // touching VibeVoice itself. Mirrors the transcription path.
-    configure_process_group(&mut recorder);
-    let child = recorder
-        .args(args)
-        .arg(&audio_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("Audio recorder failed to start: {error}"))?;
-
-    Ok(RecordingSession {
-        audio_path,
-        output_prefix,
-        started: Instant::now(),
-        started_at: Utc::now(),
-        recorder_process: child,
-        mic_level: Arc::new(AtomicU32::new(0)),
-        spectrum: empty_spectrum(),
-    })
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn audio_stream_error_impl(error: cpal::StreamError) {
-    eprintln!("VibeVoice audio stream error: {error}");
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn start_recording_stream(session: &RecordingSession) -> Result<(), String> {
-    session
-        .stream
-        .as_ref()
-        .ok_or_else(|| "Microphone stream is already stopped.".to_string())?
-        .play()
-        .map_err(|error| format!("Recording failed to start: {error}"))
-}
-
-fn stop_audio_capture(session: &mut RecordingSession) -> Result<(), String> {
-    stop_audio_capture_impl(session)
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn stop_audio_capture_impl(session: &mut RecordingSession) -> Result<(), String> {
-    // Drop joins the native callback worker before the writer's Stop sentinel.
-    // Pause alone does not establish callback completion; late samples could
-    // otherwise arrive behind Stop and be discarded.
-    drop(session.stream.take());
-    session.writer_tx.stop();
-    if let Some(writer_thread) = session.writer_thread.take() {
-        writer_thread
-            .join()
-            .map_err(|_| "Audio writer thread panicked.".to_string())??;
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn stop_audio_capture_impl(session: &mut RecordingSession) -> Result<(), String> {
-    stop_linux_recorder(&mut session.recorder_process)
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn write_mono_samples<T, F>(
-    data: &[T],
-    channels: usize,
-    writer_tx: &AudioQueue,
-    mic_level: &Arc<AtomicU32>,
-    convert: F,
-) where
-    T: Copy,
-    F: Fn(T) -> i16,
-{
-    if channels == 0 || writer_tx.has_failed() {
-        return;
-    }
-    let mut output = Vec::with_capacity(data.len() / channels.max(1));
-    let mut peak = 0_u32;
-    for frame in data.chunks(channels) {
-        let sum = frame
-            .iter()
-            .map(|sample| convert(*sample) as i32)
-            .sum::<i32>();
-        let mono = (sum / frame.len() as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        peak = peak.max(mono.unsigned_abs() as u32);
-        output.push(mono);
-    }
-    mic_level.store(
-        ((peak as f32 / i16::MAX as f32) * 1000.0) as u32,
-        Ordering::Relaxed,
-    );
-    writer_tx.push(output);
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn f32_to_i16(sample: f32) -> i16 {
-    (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn u16_to_i16(sample: u16) -> i16 {
-    (sample as i32 - 32768).clamp(i16::MIN as i32, i16::MAX as i32) as i16
-}
-
-#[cfg(target_os = "linux")]
-fn recorder_name() -> Option<String> {
-    recorder_command().map(|(name, _)| name.to_string())
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn recorder_name() -> Option<String> {
-    Some("cpal".to_string())
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn input_device_name() -> Option<String> {
-    cpal::default_host()
-        .default_input_device()
-        .and_then(|device| device.name().ok())
-}
-
-#[cfg(target_os = "linux")]
-fn input_device_name() -> Option<String> {
-    recorder_name().map(|recorder| format!("System default via {recorder}"))
-}
-
-#[cfg(target_os = "linux")]
-fn recorder_command() -> Option<(&'static str, &'static [&'static str])> {
-    if command_exists("pw-record") {
-        Some((
-            "pw-record",
-            &["--rate", "16000", "--channels", "1", "--format", "s16"],
-        ))
-    } else if command_exists("arecord") {
-        Some((
-            "arecord",
-            &["-q", "-c", "1", "-r", "16000", "-f", "S16_LE", "-t", "wav"],
-        ))
-    } else if command_exists("ffmpeg") {
-        Some((
-            "ffmpeg",
-            &[
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-f",
-                "pulse",
-                "-i",
-                "default",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-            ],
-        ))
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn stop_linux_recorder(child: &mut Child) -> Result<(), String> {
-    // Graceful stop first so the recorder can finalize the WAV header, then
-    // force-kill the whole process group so an unresponsive (SIGINT-ignoring)
-    // recorder — and any grandchildren — can never survive shutdown (#51).
-    // The child is always reaped (`wait`) on every path, leaving no zombie.
-    let pid = child.id() as i32;
-    unsafe {
-        let _ = libc::kill(pid, libc::SIGINT);
-    }
-    for _ in 0..20 {
-        if child
-            .try_wait()
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            // The leader exited gracefully, but forked grandchildren may still
-            // be alive in the recorder's private process group (see
-            // `start_audio_capture_impl`). Sweep the group best-effort so no
-            // recorder descendant survives shutdown; ESRCH (group already
-            // gone) is the expected common case and is ignored.
-            unsafe {
-                let _ = libc::kill(-pid, libc::SIGKILL);
-            }
-            return Ok(());
-        }
-        thread::sleep(std::time::Duration::from_millis(100));
-    }
-    if let Some(cleanup_error) = terminate_process_tree(child) {
-        return Err(format!("Failed to stop recorder. {cleanup_error}"));
-    }
-    Ok(())
-}
-
-fn cleanup_transcript(text: &str) -> String {
-    text.lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('[') && trimmed.contains("-->") {
-                None
-            } else {
-                Some(trimmed)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn apply_dictionary(text: &str, dictionary: &[DictionaryRule]) -> String {
-    let mut result = text.to_string();
-    for rule in dictionary.iter().filter(|rule| rule.enabled) {
-        result = replace_case_insensitive(&result, &rule.spoken, &rule.replacement);
-    }
-    result
-}
-
-fn prepare_transcript(raw: &str, settings: &Settings, dictionary: &[DictionaryRule]) -> String {
-    let cleaned = cleanup_transcript(raw);
-    if settings.dictionary_cleanup {
-        apply_dictionary(&cleaned, dictionary)
-    } else {
-        cleaned
-    }
-}
-
-fn replace_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() {
-        return input.to_string();
-    }
-    // Unicode-safe matching: never derive byte offsets from a transformed
-    // (`to_lowercase`) copy. Instead fold to `char`s and carry the original
-    // UTF-8 byte range for every folded char, so all slicing uses verified
-    // boundaries from `char_indices`. This keeps `İ` (which expands to two
-    // lowercase chars), combining marks, and other non-ASCII sequences
-    // panic-free and deterministic (left-to-right, non-overlapping).
-    let lower_needle: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-    if lower_needle.is_empty() {
-        return input.to_string();
-    }
-    let mut lower_input = Vec::new();
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for (start, character) in input.char_indices() {
-        let end = start + character.len_utf8();
-        for lower in character.to_lowercase() {
-            lower_input.push(lower);
-            ranges.push((start, end));
-        }
-    }
-    let mut output = String::new();
-    let mut lower_index = 0;
-    let mut input_index = 0;
-    while lower_index + lower_needle.len() <= lower_input.len() {
-        if lower_input[lower_index..].starts_with(&lower_needle) {
-            let start = ranges[lower_index].0;
-            let end = ranges[lower_index + lower_needle.len() - 1].1;
-            // `start`/`end` come from `char_indices`, so they are always
-            // valid UTF-8 boundaries, and `start >= input_index` holds
-            // because both advance monotonically.
-            output.push_str(&input[input_index..start]);
-            output.push_str(replacement);
-            input_index = end;
-            lower_index += lower_needle.len();
-            while lower_index < ranges.len() && ranges[lower_index].1 <= input_index {
-                lower_index += 1;
-            }
-        } else {
-            lower_index += 1;
-        }
-    }
-    output.push_str(&input[input_index..]);
-    output
-}
-
-fn copy_to_clipboard(app: &AppHandle, text: &str) -> Result<String, String> {
-    app.clipboard()
-        .write_text(text)
-        .map_err(|error| format!("Clipboard write failed: {error}"))?;
-    Ok("tauri-clipboard".to_string())
-}
-
-fn snapshot_text_clipboard(app: &AppHandle) -> Result<ClipboardSnapshot, String> {
-    // Inspect formats before choosing a representation. On Windows this
-    // rejects rich/mixed data before arboard can silently select plain text.
-    let empty = platform_clipboard::is_empty()?;
-    if empty {
-        return Ok(ClipboardSnapshot::Empty);
-    }
-    snapshot_clipboard_contents(
-        || {
-            app.clipboard()
-                .read_text()
-                .map_err(|error| error.to_string())
-        },
-        || {
-            app.clipboard()
-                .read_image()
-                .map(|image| ClipboardSnapshot::Image {
-                    rgba: image.rgba().to_vec(),
-                    width: image.width(),
-                    height: image.height(),
-                })
-                .map_err(|error| error.to_string())
-        },
-        || Ok(false),
-    )
-}
-
-fn snapshot_clipboard_contents(
-    read_text: impl FnOnce() -> Result<String, String>,
-    read_image: impl FnOnce() -> Result<ClipboardSnapshot, String>,
-    is_empty: impl FnOnce() -> Result<bool, String>,
-) -> Result<ClipboardSnapshot, String> {
-    match (read_text(), read_image()) {
-        (Ok(_), Ok(_)) => Err("Auto paste cannot restore mixed text and image contents. The clipboard was left untouched. Your transcript is ready; use Copy transcript when you want to replace it.".into()),
-        (Ok(text), Err(_)) => Ok(ClipboardSnapshot::Text(text)),
-        (Err(_), Ok(image)) => Ok(image),
-        (Err(text_error), Err(_)) => match is_empty() {
-                Ok(true) => Ok(ClipboardSnapshot::Empty),
-                Ok(false) => Err(format!("Auto paste could not preserve the clipboard: {text_error}. Your transcript is ready; use Copy transcript or change the clipboard contents and retry insertion.")),
-                Err(error) => Err(format!("Clipboard read failed: {error}. Your transcript is ready; retry insertion or use Copy transcript.")),
-        },
-    }
-}
-
-fn restore_text_clipboard(app: &AppHandle, snapshot: &ClipboardSnapshot) -> Result<(), String> {
-    match snapshot {
-        ClipboardSnapshot::Text(text) => copy_to_clipboard(app, text).map(|_| ()),
-        ClipboardSnapshot::Image {
-            rgba,
-            width,
-            height,
-        } => app
-            .clipboard()
-            .write_image(&tauri::image::Image::new(rgba, *width, *height))
-            .map_err(|error| format!("Clipboard image restore failed: {error}")),
-        ClipboardSnapshot::Empty => app
-            .clipboard()
-            .clear()
-            .map_err(|error| format!("Clipboard clear failed: {error}")),
-    }
-}
-
-fn coordinate_insertion(
-    app: &AppHandle,
-    data: &AppData,
-    text: &str,
-    should_copy: bool,
-    should_paste: bool,
-) -> InsertionReport {
-    with_insertion_lock(&data.insertion, || {
-        let clipboard_snapshot = should_paste.then(|| snapshot_text_clipboard(app));
-        #[cfg(target_os = "windows")]
-        if let Some(Err(error)) = &clipboard_snapshot {
-            if error.starts_with(
-                "Auto paste cannot safely restore rich, mixed, or private clipboard formats",
-            ) {
-                return insert_with_windows_unicode_input(text);
-            }
-        }
-        Ok(execute_insertion_transaction(
-            text,
-            should_copy,
-            should_paste,
-            || {
-                clipboard_snapshot
-                    .unwrap_or_else(|| Err("Clipboard snapshot was not requested.".to_string()))
-            },
-            || copy_to_clipboard(app, text),
-            paste_from_clipboard,
-            |snapshot| restore_text_clipboard(app, snapshot),
-        ))
-    })
-    .unwrap_or_else(|error| InsertionReport {
-        outcome: InsertionOutcome::Failed,
-        error: Some(format!("Insertion lock failed: {error}")),
-        ..InsertionReport::default()
-    })
-}
-
-#[cfg(target_os = "windows")]
-fn insert_with_windows_unicode_input(text: &str) -> Result<InsertionReport, String> {
-    Ok(match windows_clipboard::type_text(text) {
-        Ok(tool) => InsertionReport {
-            outcome: InsertionOutcome::Inserted,
-            copy_status: "not_attempted".to_string(),
-            paste_status: format!("pasted:{tool}"),
-            clipboard_restored: true,
-            ..InsertionReport::default()
-        },
-        Err(error) => InsertionReport {
-            outcome: InsertionOutcome::Failed,
-            copy_status: "not_attempted".to_string(),
-            paste_status: "failed".to_string(),
-            clipboard_restored: true,
-            error: Some(format!(
-                "Windows could not type the transcript directly: {}. Your clipboard was left untouched; {}",
-                error.message(),
-                if error.may_have_inserted_text() {
-                    "some text may already be inserted, so do not retry; use Copy transcript to recover the full transcript."
-                } else {
-                    "no input was inserted, so you can retry insertion or use Copy transcript."
-                }
-            )),
-            ..InsertionReport::default()
-        },
-    })
-}
-
-fn with_insertion_lock<T>(
-    insertion_lock: &Mutex<()>,
-    operation: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    let _guard = insertion_lock.lock().map_err(|error| error.to_string())?;
-    operation()
-}
-
-fn execute_insertion_transaction<Read, Copy, Paste, Restore>(
-    _text: &str,
-    should_copy: bool,
-    should_paste: bool,
-    read_clipboard: Read,
-    copy: Copy,
-    paste: Paste,
-    restore: Restore,
-) -> InsertionReport
-where
-    Read: FnOnce() -> Result<ClipboardSnapshot, String>,
-    Copy: FnOnce() -> Result<String, String>,
-    Paste: FnOnce() -> Result<String, String>,
-    Restore: FnOnce(&ClipboardSnapshot) -> Result<(), String>,
-{
-    // Paste always stages a temporary clipboard, independently of whether
-    // clipboard-only output is requested by the fallback setting.
-    if !should_copy && !should_paste {
-        return InsertionReport {
-            outcome: InsertionOutcome::Cancelled,
-            paste_status: "not_requested".to_string(),
-            ..InsertionReport::default()
-        };
-    }
-
-    if !should_paste {
-        let mut report = insertion_report_from_results(false, copy(), None, Ok(()));
-        report.clipboard_restored = false;
-        return report;
-    }
-
-    let snapshot = match read_clipboard() {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            return InsertionReport {
-                outcome: InsertionOutcome::Failed,
-                copy_status: "not_attempted".to_string(),
-                paste_status: "not_attempted".to_string(),
-                error: Some(error),
-                ..InsertionReport::default()
-            }
-        }
-    };
-
-    let copy_result = copy();
-    let paste_result = if should_paste && copy_result.is_ok() {
-        Some(paste())
-    } else {
-        None
-    };
-    let restore_result = restore(&snapshot);
-    insertion_report_from_results(should_paste, copy_result, paste_result, restore_result)
-}
-
-fn insertion_report_from_results(
-    should_paste: bool,
-    copy_result: Result<String, String>,
-    paste_result: Option<Result<String, String>>,
-    restore_result: Result<(), String>,
-) -> InsertionReport {
-    let mut report = InsertionReport {
-        copy_status: match &copy_result {
-            Ok(tool) => format!("copied:{tool}"),
-            Err(_) => "failed".to_string(),
-        },
-        paste_status: if !should_paste {
-            "not_requested".to_string()
-        } else {
-            match &paste_result {
-                Some(Ok(tool)) => format!("pasted:{tool}"),
-                Some(Err(_)) => "failed".to_string(),
-                None => "not_attempted".to_string(),
-            }
-        },
-        clipboard_restored: restore_result.is_ok(),
-        ..InsertionReport::default()
-    };
-
-    let mut errors = Vec::new();
-    if let Err(error) = copy_result {
-        errors.push(error);
-    }
-    if let Some(Err(error)) = paste_result {
-        errors.push(error);
-    }
-    if let Err(error) = restore_result {
-        let message = format!("Clipboard could not be restored: {error}");
-        if errors.is_empty() && should_paste {
-            report.warning = Some(format!(
-                "Paste completed. {message}. Do not retry unless you want to paste the text again."
-            ));
-        } else {
-            errors.push(message);
-        }
-    }
-    report.error = (!errors.is_empty()).then(|| errors.join(" "));
-    report.outcome = if report.error.is_some() {
-        InsertionOutcome::Failed
-    } else if should_paste {
-        InsertionOutcome::Inserted
-    } else {
-        InsertionOutcome::CopiedOnly
-    };
-    report
-}
-
-fn paste_from_clipboard() -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_paste::paste()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if cfg!(target_os = "windows") {
-            let mut command = Command::new("powershell");
-            configure_command(&mut command);
-            command.args([
-            "-STA",
-            "-NoProfile",
-            "-Command",
-            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^v')",
-        ]);
-            return run_paste_helper(&mut command, "powershell:SendKeys", PASTE_HELPER_TIMEOUT);
-        }
-        let candidates: [(&str, &[&str]); 3] = [
-            ("wtype", &["-M", "ctrl", "v", "-m", "ctrl"]),
-            ("xdotool", &["key", "ctrl+v"]),
-            ("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]),
-        ];
-        for (cmd, args) in candidates {
-            if command_exists(cmd) {
-                let mut command = Command::new(cmd);
-                configure_command(&mut command);
-                command.args(args);
-                return run_paste_helper(&mut command, cmd, PASTE_HELPER_TIMEOUT);
-            }
-        }
-        Err("Paste tool missing. Install wtype on Wayland or xdotool on X11.".to_string())
-    }
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-fn run_paste_helper(
-    command: &mut Command,
-    tool: &str,
-    timeout: Duration,
-) -> Result<String, String> {
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("{tool} failed to start: {error}"))?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        let status = match child.try_wait() {
-            Ok(status) => status,
-            Err(error) => {
-                let cleanup_error = cleanup_paste_helper(&mut child);
-                let message = match cleanup_error {
-                    Some(cleanup_error) => format!("{tool} failed: {error}; {cleanup_error}"),
-                    None => format!("{tool} failed: {error}"),
-                };
-                return Err(message);
-            }
-        };
-        match status {
-            Some(status) if status.success() => return Ok(tool.to_string()),
-            Some(_) => return Err(format!("{tool} exited with an error.")),
-            None if Instant::now() >= deadline => {
-                let timeout_message = format!("{tool} timed out after {} ms.", timeout.as_millis());
-                return match cleanup_paste_helper(&mut child) {
-                    Some(cleanup_error) => Err(format!("{timeout_message} {cleanup_error}")),
-                    None => Err(timeout_message),
-                };
-            }
-            None => thread::sleep(PASTE_HELPER_POLL_INTERVAL),
-        }
-    }
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-fn cleanup_paste_helper(child: &mut std::process::Child) -> Option<String> {
-    let kill_error = child.kill().err();
-    let wait_error = child.wait().err();
-    let mut errors = Vec::new();
-    if let Some(error) = kill_error {
-        errors.push(format!("could not be stopped: {error}"));
-    }
-    if let Some(error) = wait_error {
-        errors.push(format!("could not be reaped: {error}"));
-    }
-    (!errors.is_empty()).then(|| errors.join("; "))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn command_exists(name: &str) -> bool {
-    if cfg!(target_os = "windows") {
-        let mut command = Command::new("where");
-        configure_command(&mut command);
-        return command
-            .arg(name)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-    }
-    let mut command = Command::new("sh");
-    configure_command(&mut command);
-    command
-        .arg("-c")
-        .arg(format!(
-            "command -v '{}' >/dev/null 2>&1",
-            name.replace('\'', "")
-        ))
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn first_command(names: &[&str]) -> Option<String> {
-    names
-        .iter()
-        .find(|name| command_exists(name))
-        .map(|name| (*name).to_string())
-}
-
-fn clipboard_tool_name() -> Option<String> {
-    Some("tauri-clipboard".to_string())
-}
-
-fn paste_tool_name() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        Some("macos:Command-V (Accessibility required)".into())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if cfg!(target_os = "windows") {
-            return command_exists("powershell").then(|| "powershell:SendKeys".to_string());
-        }
-        first_command(&["wtype", "xdotool", "ydotool"])
-    }
-}
-
-fn insert_action_status(report: &InsertionReport) -> InsertActionStatus {
-    let insert_status = match report.outcome {
-        InsertionOutcome::Inserted => report
-            .paste_status
-            .strip_prefix("pasted:")
-            .map(|tool| format!("inserted:{tool}"))
-            .unwrap_or_else(|| "inserted".to_string()),
-        InsertionOutcome::CopiedOnly => report
-            .copy_status
-            .strip_prefix("copied:")
-            .map(|tool| format!("copied:{tool}"))
-            .unwrap_or_else(|| "copied".to_string()),
-        InsertionOutcome::Failed => "failed".to_string(),
-        InsertionOutcome::Cancelled => "cancelled".to_string(),
-    };
-    InsertActionStatus {
-        insert_status,
-        error: report.error.clone().or(report.warning.clone()),
-    }
-}
-
-fn voice_state_for_insertion_report(report: &InsertionReport) -> VoiceState {
-    match report.outcome {
-        InsertionOutcome::Inserted => VoiceState::Inserted,
-        InsertionOutcome::CopiedOnly => VoiceState::Copied,
-        InsertionOutcome::Failed => VoiceState::Error,
-        InsertionOutcome::Cancelled => VoiceState::Ready,
-    }
-}
-
-fn update_runtime_after_insertion(
-    app: &AppHandle,
-    data: &AppData,
-    text: &str,
-    report: &InsertionReport,
-) -> Result<(), String> {
-    let mut runtime = data.runtime.lock().map_err(|error| error.to_string())?;
-    runtime.voice_state = voice_state_for_insertion_report(report);
-    runtime.last_transcript = Some(text.to_string());
-    runtime.last_error = report.error.clone().or(report.warning.clone());
-    drop(runtime);
-    emit_state_changed(app);
-    Ok(())
-}
-
-fn default_dictionary() -> Vec<DictionaryRule> {
-    [
-        ("next js", "Next.js"),
-        ("react js", "React.js"),
-        ("typescript", "TypeScript"),
-        ("java script", "JavaScript"),
-        ("node js", "Node.js"),
-        ("super base", "Supabase"),
-        ("post gres", "PostgreSQL"),
-        ("postgress", "PostgreSQL"),
-        ("github", "GitHub"),
-        ("github actions", "GitHub Actions"),
-        ("open ai", "OpenAI"),
-        ("open router", "OpenRouter"),
-        ("tail wind", "Tailwind"),
-        ("docker compose", "Docker Compose"),
-        ("fast api", "FastAPI"),
-    ]
-    .into_iter()
-    .map(|(spoken, replacement)| DictionaryRule {
-        id: Uuid::new_v4().to_string(),
-        spoken: spoken.to_string(),
-        replacement: replacement.to_string(),
-        enabled: true,
-    })
-    .collect()
-}
-
 fn set_runtime_error(data: &tauri::State<AppData>, message: &str) -> Result<(), String> {
     let mut runtime = data.runtime.lock().map_err(|error| error.to_string())?;
     runtime.voice_state = VoiceState::Error;
@@ -3589,20 +2536,29 @@ fn spawn_meter_emitter(
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
-            let is_recording = app
-                .state::<AppData>()
-                .runtime
-                .lock()
-                .map(|runtime| {
-                    matches!(runtime.voice_state, VoiceState::Recording)
-                        && runtime
-                            .recording
-                            .as_ref()
-                            .is_some_and(|session| Arc::ptr_eq(&session.spectrum, &spectrum))
-                })
-                .unwrap_or(false);
-            if !is_recording {
-                break;
+            let data = app.state::<AppData>();
+            let interrupted = data.runtime.lock().ok().and_then(|mut runtime| {
+                if !matches!(runtime.voice_state, VoiceState::Recording) {
+                    return None;
+                }
+                runtime
+                    .recording
+                    .as_mut()
+                    .filter(|session| Arc::ptr_eq(&session.spectrum, &spectrum))
+                    .map(detect_interruption)
+            });
+            match interrupted {
+                Some(false) => {}
+                Some(true) => {
+                    // Shutdown joins this thread while holding the lifecycle
+                    // lock that stopping needs, so stop from elsewhere.
+                    let app = app.clone();
+                    async_runtime::spawn(async move {
+                        let _ = stop_recording_impl(app.clone(), app.state::<AppData>()).await;
+                    });
+                    break;
+                }
+                None => break,
             }
             #[cfg(target_os = "linux")]
             if let Some(level) = live_spectrum.poll() {
@@ -3618,140 +2574,37 @@ fn spawn_meter_emitter(
     })
 }
 
-fn parse_hotkey(hotkey: &str) -> Result<Shortcut, String> {
-    let normalized = hotkey
-        .replace("Ctrl", "Control")
-        .replace("ctrl", "Control")
-        .replace(' ', "");
-    Shortcut::from_str(&normalized).or_else(|_| {
-        if normalized.eq_ignore_ascii_case("Control+Alt+Space") {
-            Ok(Shortcut::new(
-                Some(Modifiers::CONTROL | Modifiers::ALT),
-                Code::Space,
-            ))
-        } else {
-            Err(format!("Unsupported hotkey: {hotkey}. Try Ctrl+Alt+Space."))
-        }
-    })
+/// VibeVoice has nowhere to put dictated text except the box in its setup, so
+/// pasting into it would lose the text while reporting success.
+fn is_main_window_focused(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .is_some_and(|window| window.is_focused().unwrap_or(false))
 }
 
-fn register_hotkey_handler(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
-    let app_handle = app.clone();
-    app.global_shortcut()
-        .on_shortcut(shortcut, move |_app, _shortcut, event| {
-            let state = app_handle.state::<AppData>();
-            if event.state() != ShortcutState::Pressed {
-                state.hotkey_down.store(false, Ordering::Release);
-                return;
-            }
-            if state.hotkey_capture.load(Ordering::Acquire) {
-                return;
-            }
-            if state.hotkey_down.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            // Fast toggle during Preparing cancels the in-flight start (#50):
-            // both Recording and Preparing route to stop.
-            let should_stop = state
-                .runtime
-                .lock()
-                .map(|runtime| {
-                    matches!(
-                        runtime.voice_state,
-                        VoiceState::Recording | VoiceState::Preparing
-                    )
-                })
-                .unwrap_or(false);
-            if should_stop {
-                let app_for_stop = app_handle.clone();
-                async_runtime::spawn(async move {
-                    let state = app_for_stop.state::<AppData>();
-                    let _ = stop_recording_impl(app_for_stop.clone(), state).await;
-                });
-            } else {
-                let app_for_start = app_handle.clone();
-                async_runtime::spawn(async move {
-                    let state = app_for_start.state::<AppData>();
-                    let _ = start_recording_impl(app_for_start.clone(), state);
-                });
-            }
-        })
-        .map_err(|error| format!("Hotkey registration failed: {error}"))
+fn open_main_window(app: &AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or("Main window not found")?;
+    window
+        .show()
+        .and_then(|()| window.unminimize())
+        .and_then(|()| window.set_focus())
+        .map_err(|error| error.to_string())
 }
 
-fn register_global_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
-    let shortcut = parse_hotkey(hotkey)?;
-    register_hotkey_handler(app, shortcut)
-}
-
-fn replace_global_hotkey(app: &AppHandle, previous: &str, next: &str) -> Result<(), String> {
-    let previous = parse_hotkey(previous)?;
-    let next = parse_hotkey(next)?;
-    if previous == next && app.global_shortcut().is_registered(next) {
-        return Ok(());
-    }
-    // Keep the working shortcut until the OS accepts its replacement.
-    if !app.global_shortcut().is_registered(next) {
-        register_hotkey_handler(app, next)?;
-    }
-    if previous != next && app.global_shortcut().is_registered(previous) {
-        if let Err(error) = app.global_shortcut().unregister(previous) {
-            let _ = app.global_shortcut().unregister(next);
-            return Err(format!("Could not remove previous hotkey: {error}"));
-        }
-    }
-    app.state::<AppData>()
-        .hotkey_down
-        .store(false, Ordering::Release);
-    Ok(())
-}
-
-fn show_window(app: &AppHandle, label: &str) {
-    if let Some(window) = app.get_webview_window(label) {
-        let _ = window.show();
-        let _ = window.set_focus();
+/// Never focuses the pill: the transcript goes to whatever has the focus.
+fn toggle_pill(app: &AppHandle) {
+    if let Some(pill) = app.get_webview_window("pill") {
+        let _ = match pill.is_visible() {
+            Ok(true) => pill.hide(),
+            _ => pill.show(),
+        };
     }
 }
 
-fn toggle_window(app: &AppHandle, label: &str) {
-    if let Some(window) = app.get_webview_window(label) {
-        match window.is_visible() {
-            Ok(true) => {
-                let _ = window.hide();
-            }
-            _ => {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }
-    }
-}
-
-fn toggle_recording(app: &AppHandle) {
-    let state = app.state::<AppData>();
-    // Fast toggle during Preparing cancels the in-flight start (#50).
-    let should_stop = state
-        .runtime
-        .lock()
-        .map(|runtime| {
-            matches!(
-                runtime.voice_state,
-                VoiceState::Recording | VoiceState::Preparing
-            )
-        })
-        .unwrap_or(false);
-    if should_stop {
-        let app_for_stop = app.clone();
-        async_runtime::spawn(async move {
-            let state = app_for_stop.state::<AppData>();
-            let _ = stop_recording_impl(app_for_stop.clone(), state).await;
-        });
-    } else {
-        let app_for_start = app.clone();
-        async_runtime::spawn(async move {
-            let state = app_for_start.state::<AppData>();
-            let _ = start_recording_impl(app_for_start.clone(), state);
-        });
+fn show_main_window_or_log(app: &AppHandle) {
+    if let Err(error) = open_main_window(app) {
+        eprintln!("Could not open the main window: {error}");
     }
 }
 
@@ -3783,8 +2636,8 @@ fn setup_tray(app: &AppHandle) -> Result<(), String> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => show_window(app, "main"),
-            "toggle_pill" => toggle_window(app, "pill"),
+            "show" => show_main_window_or_log(app),
+            "toggle_pill" => toggle_pill(app),
             "toggle_recording" => toggle_recording(app),
             "quit" => app.exit(0),
             _ => {}
@@ -3798,7 +2651,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), String> {
             | TrayIconEvent::DoubleClick {
                 button: MouseButton::Left,
                 ..
-            } => show_window(tray.app_handle(), "main"),
+            } => show_main_window_or_log(tray.app_handle()),
             _ => {}
         })
         .build(app)
@@ -3838,8 +2691,16 @@ fn shutdown_app(app: &AppHandle) {
         shutdown_recording_session(&mut session);
     }
 
-    if let Ok(mut workers) = data.worker_threads.lock() {
-        for worker in workers.drain(..) {
+    // A finishing worker may still add a thread, so never join under the lock.
+    loop {
+        let workers = match data.worker_threads.lock() {
+            Ok(mut workers) => std::mem::take(&mut *workers),
+            Err(_) => break,
+        };
+        if workers.is_empty() {
+            break;
+        }
+        for worker in workers {
             let _ = worker.join();
         }
     }
@@ -3864,7 +2725,13 @@ fn track_thread(threads: &Mutex<Vec<thread::JoinHandle<()>>>, thread: thread::Jo
 }
 
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    portal::select_window_backend();
     let app = tauri::Builder::default()
+        // Has to come first, so a second launch stops before it does anything.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main_window_or_log(app);
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(
             tauri_plugin_autostart::Builder::new()
@@ -3881,11 +2748,13 @@ pub fn run() {
             component_update_cancel: Arc::new(AtomicBool::new(false)),
             settings: Mutex::new(()),
             hotkey_capture: AtomicBool::new(false),
-            hotkey_down: AtomicBool::new(false),
+            hotkey_gate: Mutex::default(),
+            hotkey_input: OnceLock::new(),
+            desktop: Mutex::default(),
             runtime: Mutex::new(RuntimeState::default()),
             diagnostics_cache: Mutex::new(None),
-            history: Mutex::new(()),
-            insertion: Mutex::new(()),
+            history: Mutex::default(),
+            insertion: Mutex::new(None),
             lifecycle: Mutex::new(()),
             shutdown: Arc::new(AtomicBool::new(false)),
             transcription_cancel: Mutex::new(None),
@@ -3903,10 +2772,14 @@ pub fn run() {
             set_hotkey_capture,
             start_recording,
             stop_recording,
+            cancel_recording,
             cancel_transcription,
             copy_text,
             insert_text,
+            request_paste_permission,
             delete_history_item,
+            update_history_item,
+            reprocess_history_item,
             clear_history,
             export_history,
             add_dictionary_rule,
@@ -3916,9 +2789,16 @@ pub fn run() {
             update_whisper_component,
             cancel_whisper_update,
             open_release_page,
-            show_main_window
+            show_main_window,
+            pill::set_pill_region
         ])
         .on_window_event(|window, event| {
+            // Hide instead of destroying: WebKitGTK never ends a closed
+            // window's web process, so every reopen would leak another one.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
             if window.label() == "main"
                 && matches!(
                     event,
@@ -3940,6 +2820,11 @@ pub fn run() {
             }
             setup_tray(app.handle())?;
             let settings = load_settings(app.handle())?;
+            if let Err(error) =
+                purge_history(app.handle(), &app.state::<AppData>().history, &settings)
+            {
+                eprintln!("Could not remove expired history: {error}");
+            }
             if let Some(pill) = app.get_webview_window("pill") {
                 pill.set_always_on_top(settings.pill_always_on_top)?;
             }
@@ -3951,7 +2836,9 @@ pub fn run() {
             let hotkey = load_settings(app.handle())
                 .map(|settings| settings.hotkey)
                 .unwrap_or_else(|_| Settings::default().hotkey);
+            start_hotkey_worker(app.handle());
             if let Err(error) = register_global_hotkey(app.handle(), &hotkey) {
+                set_hotkey_status(app.handle(), Backend::Unavailable, Some(error.clone()));
                 if let Ok(mut runtime) = app.state::<AppData>().runtime.lock() {
                     runtime.voice_state = VoiceState::Error;
                     runtime.last_error = Some(error);
@@ -4107,6 +2994,8 @@ mod tests {
             &settings,
             &root.join("samples/jfk.wav"),
             &prefix,
+            11000,
+            TimeBudget::from_settings(&settings),
             &AtomicBool::new(false),
             &AtomicBool::new(false),
         )
@@ -4179,7 +3068,7 @@ mod tests {
             .stderr(Stdio::null());
         assert!(run_process_with_deadline_measured(
             &mut command,
-            Duration::from_secs(15),
+            TimeBudget::starting_now(Duration::from_secs(15)),
             &cancel,
             &shutdown
         )
@@ -4193,7 +3082,16 @@ mod tests {
         };
         let prefix =
             std::env::temp_dir().join(format!("vibevoice-updater-live-{}", Uuid::new_v4()));
-        let (text, metrics) = transcribe(&settings, &sample, &prefix, &cancel, &shutdown).unwrap();
+        let (text, metrics) = transcribe(
+            &settings,
+            &sample,
+            &prefix,
+            11000,
+            TimeBudget::from_settings(&settings),
+            &cancel,
+            &shutdown,
+        )
+        .unwrap();
         assert!(text.contains("country"));
         fs::remove_file(prefix.with_extension("txt")).unwrap();
         let receipt_path =
@@ -4325,6 +3223,235 @@ mod tests {
             prepare_transcript("github actions", &settings, &rules),
             "github actions"
         );
+    }
+
+    #[test]
+    fn fast_model_selection_is_bounded_and_respects_custom_models() {
+        let root = std::env::temp_dir().join(format!("vv-fast-model-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let fast_model = root.join("tiny.en.bin");
+        fs::write(&fast_model, b"model fixture").unwrap();
+        let mut settings = Settings {
+            fast_model_path: fast_model.display().to_string(),
+            model_strategy: ModelStrategy::Auto,
+            ..Settings::default()
+        };
+        assert_eq!(
+            preferred_fast_model(&settings, 5_500),
+            Some(fast_model.clone())
+        );
+        assert_eq!(preferred_fast_model(&settings, 5_501), None);
+        settings.model_strategy = ModelStrategy::BaseOnly;
+        assert_eq!(preferred_fast_model(&settings, 2_000), None);
+        settings.model_strategy = ModelStrategy::Auto;
+        settings.model_path = root
+            .join("whisper-components/models")
+            .join(format!("ggml-base.en-{}.bin", whisper_update::MODEL_SHA))
+            .display()
+            .to_string();
+        assert_eq!(
+            preferred_fast_model(&settings, 2_000),
+            Some(fast_model.clone())
+        );
+        settings.model_path = root.join("custom-model.bin").display().to_string();
+        assert_eq!(preferred_fast_model(&settings, 2_000), None);
+        settings.model_path = AUTO_PATH.into();
+        fs::remove_file(&fast_model).unwrap();
+        assert_eq!(preferred_fast_model(&settings, 2_000), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_short_model_retries_base_and_discards_stale_output() {
+        let root = std::env::temp_dir().join(format!("vv-fast-fallback-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("whisper-components/models")).unwrap();
+        let base = root
+            .join("whisper-components/models")
+            .join(format!("ggml-base.en-{}.bin", whisper_update::MODEL_SHA));
+        let fast = root.join("tiny.en.bin");
+        let audio = root.join("audio.wav");
+        let engine = root.join("whisper-cli");
+        let prefix = root.join("result");
+        fs::write(&base, b"base model fixture").unwrap();
+        fs::write(&fast, b"tiny model fixture").unwrap();
+        fs::write(&audio, b"test audio").unwrap();
+        fs::write(
+            &engine,
+            format!("#!/bin/sh\nmodel=\nprefix=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -m) model=$2; shift 2 ;;\n    -of) prefix=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$model\" in *tiny.en.bin) printf 'tiny\\n' >> '{}' ; sleep 0.1; exit 7 ;; esac\nsleep 0.1\nprintf 'base transcript' > \"$prefix.txt\"\n", root.join("calls").display()),
+        )
+        .unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(prefix.with_extension("txt"), "stale transcript").unwrap();
+        let settings = Settings {
+            whisper_binary_path: engine.display().to_string(),
+            model_path: base.display().to_string(),
+            fast_model_path: fast.display().to_string(),
+            model_strategy: ModelStrategy::Auto,
+            ..Settings::default()
+        };
+        let (transcript, metrics) = transcribe(
+            &settings,
+            &audio,
+            &prefix,
+            2_000,
+            TimeBudget::from_settings(&settings),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(transcript, "base transcript");
+        assert_eq!(metrics.model_variant, "base.en");
+        assert!(metrics.fast_model_fallback);
+        assert!(
+            metrics.transcription_ms >= 180,
+            "failed tiny time was excluded: {} ms",
+            metrics.transcription_ms
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        let (_, metrics) = transcribe(
+            &settings,
+            &audio,
+            &prefix,
+            2_000,
+            TimeBudget::from_settings(&settings),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(metrics.fast_model_fallback);
+        assert_eq!(
+            fs::read_to_string(root.join("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        fs::write(&fast, b"replaced tiny model fixture").unwrap();
+        let (_, metrics) = transcribe(
+            &settings,
+            &audio,
+            &prefix,
+            2_000,
+            TimeBudget::from_settings(&settings),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(metrics.fast_model_fallback);
+        assert_eq!(
+            fs::read_to_string(root.join("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn output_modes_preserve_identifiers_and_apply_dictionary_after_cleanup() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.output_mode, OutputMode::Clean);
+        let dictionary = vec![DictionaryRule {
+            id: "1".into(),
+            spoken: "postgresql".into(),
+            replacement: "PostgreSQL".into(),
+            enabled: true,
+        }];
+        settings.output_mode = OutputMode::Verbatim;
+        assert_eq!(
+            prepare_transcript(
+                "um, I useEffect\n  \n[00:01.0 --> 00:02.0] discarded\n  ",
+                &settings,
+                &[]
+            ),
+            "um, I useEffect"
+        );
+        settings.output_mode = OutputMode::Clean;
+        assert_eq!(
+            prepare_transcript(
+                "I, um, useEffect, uh, with postgresql",
+                &settings,
+                &dictionary
+            ),
+            "I, um, useEffect, uh, with PostgreSQL"
+        );
+        assert_eq!(
+            prepare_transcript("Um, Ubuntu is our product.", &settings, &[]),
+            "Um, Ubuntu is our product."
+        );
+        settings.output_mode = OutputMode::Polished;
+        assert_eq!(
+            prepare_transcript("hello useEffect 42", &settings, &[]),
+            "Hello useEffect 42"
+        );
+        assert_eq!(
+            prepare_transcript("hello world", &settings, &[]),
+            "Hello world."
+        );
+    }
+
+    #[test]
+    fn model_diagnostics_use_custom_model_filename() {
+        assert_eq!(
+            model_diagnostic_name(Path::new("/models/my-finetuned-whisper.bin")),
+            "my-finetuned-whisper.bin"
+        );
+        assert_eq!(
+            model_diagnostic_name(Path::new(&format!(
+                "/whisper-components/models/ggml-base.en-{}.bin",
+                whisper_update::MODEL_SHA
+            ))),
+            "base.en"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transcription_metrics_identify_the_custom_model_actually_used() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("vv-custom-model-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let model = root.join("my-finetuned-whisper.bin");
+        let engine = root.join("whisper-cli");
+        let audio = root.join("audio.wav");
+        fs::write(&model, b"custom model fixture").unwrap();
+        fs::write(&audio, b"test audio").unwrap();
+        fs::write(
+            &engine,
+            "#!/bin/sh\nmodel=\nprefix=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -m) model=$2; shift 2 ;;\n    -of) prefix=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ntest -f \"$model\" || exit 8\nprintf 'custom transcript' > \"$prefix.txt\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        let settings = Settings {
+            whisper_binary_path: engine.display().to_string(),
+            model_path: model.display().to_string(),
+            ..Settings::default()
+        };
+
+        let (transcript, metrics) = transcribe(
+            &settings,
+            &audio,
+            &root.join("result"),
+            10_000,
+            TimeBudget::from_settings(&settings),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert_eq!(transcript, "custom transcript");
+        assert_eq!(metrics.model_variant, "my-finetuned-whisper.bin");
+        assert!(!metrics.fast_model_fallback);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4487,6 +3614,8 @@ mod tests {
             recorder_process: Command::new("sleep").arg("30").spawn().unwrap(),
             mic_level: Arc::new(AtomicU32::new(0)),
             spectrum: empty_spectrum(),
+            live: None,
+            interrupted: false,
         };
         cleanup_recording_artifacts(&session);
         let mut session = session;
@@ -4677,6 +3806,9 @@ mod tests {
             settings.transcription_timeout_seconds,
             DEFAULT_TRANSCRIPTION_TIMEOUT_SECONDS
         );
+        assert_eq!(settings.fast_model_path, AUTO_PATH);
+        assert_eq!(settings.model_strategy, ModelStrategy::BaseOnly);
+        assert_eq!(settings.output_mode, OutputMode::Clean);
     }
 
     #[test]
@@ -4763,54 +3895,19 @@ mod tests {
     }
 
     #[test]
-    fn insertion_report_marks_paste_failure_as_failed() {
-        let report = insertion_report_from_results(
+    fn clipboard_failure_is_reported_and_nothing_is_pasted() {
+        let report = execute_insertion_transaction(
             true,
-            Ok("tauri-clipboard".to_string()),
-            Some(Err("Paste failed".to_string())),
-            Ok(()),
+            true,
+            Ok(ClipboardSnapshot::Empty),
+            || Err("Clipboard unavailable".to_string()),
+            || panic!("nothing was staged"),
+            |_| panic!("nothing was replaced"),
         );
-
-        assert_eq!(report.outcome, InsertionOutcome::Failed);
-        assert_eq!(report.copy_status, "copied:tauri-clipboard");
-        assert_eq!(report.paste_status, "failed");
-        assert_eq!(report.error.as_deref(), Some("Paste failed"));
-    }
-
-    #[test]
-    fn insertion_report_marks_clipboard_failure_as_failed() {
-        let report = insertion_report_from_results(
-            false,
-            Err("Clipboard unavailable".to_string()),
-            None,
-            Ok(()),
-        );
-
         assert_eq!(report.outcome, InsertionOutcome::Failed);
         assert_eq!(report.copy_status, "failed");
+        assert_eq!(report.paste_status, "not_attempted");
         assert_eq!(report.error.as_deref(), Some("Clipboard unavailable"));
-    }
-
-    #[test]
-    fn successful_paste_with_failed_restore_is_inserted_with_a_warning() {
-        let report = insertion_report_from_results(
-            true,
-            Ok("clipboard".into()),
-            Some(Ok("paste".into())),
-            Err("busy".into()),
-        );
-        assert_eq!(report.outcome, InsertionOutcome::Inserted);
-        assert!(matches!(
-            voice_state_for_insertion_report(&report),
-            VoiceState::Inserted
-        ));
-        assert_eq!(report.error, None);
-        assert!(!report.clipboard_restored);
-        assert!(report.warning.as_deref().unwrap().contains("Do not retry"));
-        assert_eq!(
-            insert_action_status(&report).insert_status,
-            "inserted:paste"
-        );
     }
 
     #[test]
@@ -4818,13 +3915,9 @@ mod tests {
         use std::cell::RefCell;
         let actions = RefCell::new(Vec::new());
         let report = execute_insertion_transaction(
-            "words",
             false,
             true,
-            || {
-                actions.borrow_mut().push("snapshot");
-                Ok(ClipboardSnapshot::Empty)
-            },
+            Ok(ClipboardSnapshot::Text("mine".into())),
             || {
                 actions.borrow_mut().push("copy");
                 Ok("clipboard".into())
@@ -4833,33 +3926,34 @@ mod tests {
                 actions.borrow_mut().push("paste");
                 Ok("paste".into())
             },
-            |_| {
+            |snapshot| {
+                assert_eq!(snapshot, ClipboardSnapshot::Text("mine".into()));
                 actions.borrow_mut().push("restore");
-                Ok(())
             },
         );
         assert_eq!(report.outcome, InsertionOutcome::Inserted);
         assert!(report.clipboard_restored);
-        assert_eq!(*actions.borrow(), ["snapshot", "copy", "paste", "restore"]);
+        assert_eq!(*actions.borrow(), ["copy", "paste", "restore"]);
     }
 
     #[test]
-    fn insertion_report_records_clipboard_snapshot_failure() {
+    fn unreadable_clipboard_does_not_block_the_paste() {
         let report = execute_insertion_transaction(
-            "transcript",
             true,
             true,
-            || Err("Clipboard read failed: unavailable".to_string()),
+            Err("Clipboard read failed: unavailable".to_string()),
             || Ok("tauri-clipboard".to_string()),
             || Ok("xdotool".to_string()),
-            |_| Ok(()),
+            |_| panic!("there is nothing to restore"),
         );
-
-        assert_eq!(report.outcome, InsertionOutcome::Failed);
-        assert_eq!(report.copy_status, "not_attempted");
-        assert_eq!(report.paste_status, "not_attempted");
+        assert_eq!(report.outcome, InsertionOutcome::Inserted);
         assert!(!report.clipboard_restored);
-        assert!(report.error.unwrap().contains("Clipboard read failed"));
+        assert_eq!(report.error, None);
+        assert!(report.warning.is_some());
+        assert_eq!(
+            insert_action_status(&report).insert_status,
+            "inserted:xdotool"
+        );
     }
 
     #[test]
@@ -4922,56 +4016,11 @@ mod tests {
     }
 
     #[test]
-    fn insertion_restores_empty_and_image_snapshots_after_success_or_paste_failure() {
-        for snapshot in [
-            ClipboardSnapshot::Empty,
-            ClipboardSnapshot::Image {
-                rgba: vec![10, 20, 30, 255],
-                width: 1,
-                height: 1,
-            },
-        ] {
-            for paste_succeeds in [false, true] {
-                let restored = std::cell::RefCell::new(None);
-                let report = execute_insertion_transaction(
-                    "transcript",
-                    true,
-                    true,
-                    || Ok(snapshot.clone()),
-                    || Ok("tauri-clipboard".into()),
-                    || {
-                        if paste_succeeds {
-                            Ok("paste".into())
-                        } else {
-                            Err("target lost focus".into())
-                        }
-                    },
-                    |value| {
-                        *restored.borrow_mut() = Some(value.clone());
-                        Ok(())
-                    },
-                );
-                assert_eq!(*restored.borrow(), Some(snapshot.clone()));
-                assert!(report.clipboard_restored);
-                assert_eq!(
-                    report.outcome,
-                    if paste_succeeds {
-                        InsertionOutcome::Inserted
-                    } else {
-                        InsertionOutcome::Failed
-                    }
-                );
-            }
-        }
-    }
-
-    #[test]
     fn clipboard_only_output_does_not_snapshot_or_restore_clipboard() {
         let report = execute_insertion_transaction(
-            "transcript",
             true,
             false,
-            || panic!("clipboard should not be read for an intentional copy"),
+            Err("not requested".into()),
             || Ok("tauri-clipboard".to_string()),
             || panic!("paste should not run for clipboard-only output"),
             |_| panic!("clipboard should not be restored for an intentional copy"),
@@ -4984,32 +4033,31 @@ mod tests {
     }
 
     #[test]
-    fn failed_paste_restores_the_previous_clipboard_text() {
-        let restored = Arc::new(Mutex::new(None));
-        let restored_text = Arc::clone(&restored);
-        let report = execute_insertion_transaction(
-            "transcript",
-            true,
-            true,
-            || Ok(ClipboardSnapshot::Text("previous clipboard".to_string())),
-            || Ok("tauri-clipboard".to_string()),
-            || Err("Paste target lost focus".to_string()),
-            move |snapshot| {
-                let ClipboardSnapshot::Text(text) = snapshot else {
-                    panic!("expected text snapshot")
-                };
-                *restored_text.lock().unwrap() = Some(text.clone());
-                Ok(())
-            },
-        );
+    fn a_paste_that_did_not_happen_leaves_the_transcript_on_the_clipboard() {
+        let attempt = |error| {
+            execute_insertion_transaction(
+                false,
+                true,
+                Ok(ClipboardSnapshot::Text("previous clipboard".into())),
+                || Ok("tauri-clipboard".to_string()),
+                || Err(error),
+                |_| panic!("the transcript must stay on the clipboard"),
+            )
+        };
+        let failed = attempt(PasteError::Failed("Paste target lost focus.".into()));
+        assert_eq!(failed.outcome, InsertionOutcome::Failed);
+        assert!(!failed.clipboard_restored);
+        let error = failed.error.unwrap();
+        assert!(error.contains("lost focus") && error.contains("on the clipboard"));
 
-        assert_eq!(report.outcome, InsertionOutcome::Failed);
-        assert!(report.clipboard_restored);
-        assert_eq!(
-            restored.lock().unwrap().as_deref(),
-            Some("previous clipboard")
-        );
-        assert!(report.error.unwrap().contains("lost focus"));
+        let not_ready = attempt(PasteError::NotReady("Allow it once.".into()));
+        assert_eq!(not_ready.outcome, InsertionOutcome::CopiedOnly);
+        assert_eq!(not_ready.error, None);
+        assert_eq!(not_ready.warning.as_deref(), Some("Allow it once."));
+        assert!(matches!(
+            voice_state_for_insertion_report(&not_ready),
+            VoiceState::Copied
+        ));
     }
 
     #[test]
@@ -5023,7 +4071,7 @@ mod tests {
                 let active = Arc::clone(&active);
                 let peak = Arc::clone(&peak);
                 thread::spawn(move || {
-                    with_insertion_lock(&insertion_lock, || {
+                    with_insertion_lock(&insertion_lock, |_| {
                         let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(current, Ordering::SeqCst);
                         thread::sleep(Duration::from_millis(10));
@@ -5210,7 +4258,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vibevoice-history-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let path = Arc::new(root.join("history.json"));
-        let history_lock = Arc::new(Mutex::new(()));
+        let history_lock = Arc::new(Mutex::<HistoryCache>::default());
         write_history(path.as_ref(), &[]).unwrap();
 
         let workers: Vec<_> = (0..16)
@@ -5292,90 +4340,6 @@ mod tests {
         ] {
             assert!(!is_allowed_release_url(bad), "must reject {bad:?}");
         }
-    }
-
-    // ---- WP2 #53: Unicode-safe dictionary replacement ----
-
-    #[test]
-    fn dictionary_handles_dotted_capital_i_without_panic() {
-        // U+0130 lowercases to two chars (`i` + combining dot); the old
-        // byte-offset implementation sliced mid-character and panicked.
-        assert_eq!(replace_case_insensitive("İstanbul", "i", "X"), "Xstanbul");
-        assert_eq!(replace_case_insensitive("I", "İ", "X"), "I");
-    }
-
-    #[test]
-    fn dictionary_handles_combining_characters() {
-        // Combining marks must never split UTF-8 boundaries or panic. Matching
-        // is simple case-folding without Unicode normalization, so identical
-        // normal forms match and cross-form inputs are safely left alone.
-        let decomposed = "cafe\u{301}";
-        assert_eq!(
-            replace_case_insensitive(decomposed, "CAFE\u{301}", "coffee"),
-            "coffee"
-        );
-        assert_eq!(
-            replace_case_insensitive(decomposed, "café", "coffee"),
-            decomposed
-        );
-        assert_eq!(
-            replace_case_insensitive("café", "CAFE\u{301}", "coffee"),
-            "café"
-        );
-    }
-
-    #[test]
-    fn dictionary_handles_non_ascii_needle_and_replacement() {
-        assert_eq!(
-            replace_case_insensitive("CAFÉ AU LAIT", "café", "coffee"),
-            "coffee AU LAIT"
-        );
-        assert_eq!(
-            replace_case_insensitive("hello world", "world", "wörld ✓"),
-            "hello wörld ✓"
-        );
-        assert_eq!(
-            replace_case_insensitive("naïve NAÏVE", "naïve", "simple"),
-            "simple simple"
-        );
-    }
-
-    #[test]
-    fn dictionary_handles_ascii_no_match_and_overlapping_rules() {
-        assert_eq!(
-            replace_case_insensitive("hello world", "xyz", "Q"),
-            "hello world"
-        );
-        // Deterministic left-to-right, non-overlapping application.
-        assert_eq!(replace_case_insensitive("aaa", "aa", "b"), "ba");
-        assert_eq!(
-            replace_case_insensitive("next js and NEXT JS", "next js", "Next.js"),
-            "Next.js and Next.js"
-        );
-        assert_eq!(replace_case_insensitive("", "a", "b"), "");
-        assert_eq!(replace_case_insensitive("abc", "", "b"), "abc");
-    }
-
-    #[test]
-    fn dictionary_applies_rules_deterministically_in_order() {
-        let rules = vec![
-            DictionaryRule {
-                id: "1".to_string(),
-                spoken: "github actions".to_string(),
-                replacement: "GitHub Actions".to_string(),
-                enabled: true,
-            },
-            DictionaryRule {
-                id: "2".to_string(),
-                spoken: "github".to_string(),
-                replacement: "GitHub".to_string(),
-                enabled: true,
-            },
-        ];
-        assert_eq!(
-            apply_dictionary("use github actions today", &rules),
-            "use GitHub Actions today"
-        );
     }
 
     // ---- WP2 #54: corrupt-history cleanup contract ----
@@ -6045,6 +5009,8 @@ mod tests {
             recorder_process: child,
             mic_level: Arc::new(AtomicU32::new(0)),
             spectrum: empty_spectrum(),
+            live: None,
+            interrupted: false,
         }
     }
 

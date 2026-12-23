@@ -186,8 +186,7 @@ impl LiveWavSpectrum {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn open_live_wav(path: &std::path::Path) -> Option<(std::fs::File, u32)> {
+pub fn open_live_wav(path: &std::path::Path) -> Option<(std::fs::File, u32)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let mut header = [0u8; 12];

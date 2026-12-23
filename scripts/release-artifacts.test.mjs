@@ -16,7 +16,7 @@ const bundleFiles = {
     rpm: 'VibeVoice-0.2.8-1.x86_64.rpm',
   },
   'darwin-aarch64': {
-    app: 'VibeVoice_aarch64.app.tar.gz',
+    app: 'VibeVoice.app.tar.gz',
   },
 };
 
@@ -52,6 +52,8 @@ test('one complete manifest preserves generic and bundle-specific updater target
     'linux-x86_64-rpm',
     'darwin-aarch64',
     'darwin-aarch64-app',
+    'darwin-x86_64',
+    'darwin-x86_64-app',
   ];
   assert.deepEqual(Object.keys(manifest.platforms).sort(), expectedTargets.sort());
   for (const [platform, bundles] of Object.entries(bundleFiles)) {
@@ -65,6 +67,7 @@ test('one complete manifest preserves generic and bundle-specific updater target
   assert.equal(manifest.platforms['windows-x86_64'], manifest.platforms['windows-x86_64-msi']);
   assert.equal(manifest.platforms['linux-x86_64'], manifest.platforms['linux-x86_64-appimage']);
   assert.equal(manifest.platforms['darwin-aarch64'], manifest.platforms['darwin-aarch64-app']);
+  assert.equal(manifest.platforms['darwin-x86_64'], manifest.platforms['darwin-aarch64']);
   assert.equal(readdirSync(output).length, 13);
 }));
 

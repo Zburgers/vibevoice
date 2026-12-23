@@ -1,22 +1,39 @@
+import { useRef } from "react";
 import { createRoot } from "react-dom/client";
-import { useState } from "react";
-import { PillWindow } from "./PillWindow";
-import { fallbackState, stateToPhase, actionIcon } from "./types";
+import { PILL_REGIONS, PillWindow } from "./PillWindow";
+import type { PillView } from "./PillWindow";
+import { fallbackState } from "./types";
 import type { VoiceState } from "./types";
-import "./App.css";
-function Preview() {
-  const [expanded, setExpanded] = useState(false);
-  const states: VoiceState[] = ["Ready", "Preparing", "Recording", "Processing", "Error", "Inserted", "Copied"];
-  const props = (voice_state: VoiceState) => ({
-    state: { ...fallbackState, voice_state, last_transcript: voice_state === "Ready" ? "" : "Transcript ".repeat(100) },
-    phase: stateToPhase[voice_state], lastText: voice_state === "Error" ? "Could not transcribe. Try recording again." : "A transcript that stays readable in the compact menu. ".repeat(10),
-    recordingSeconds: 12, primaryDisabled: false, ActionIcon: actionIcon(voice_state),
-    onToggleExpanded: () => setExpanded(value => !value), onCollapse: () => setExpanded(false),
-    onDrag: () => {}, onPrimary: () => {}, onCopy: () => {}, onPaste: () => {}, onOpenMain: () => {},
-  });
-  return <div style={{ height: "100%", overflow: "auto", background: "var(--bg)", padding: 24 }}>
-    <h1>Pill preview</h1><div style={{ width: expanded ? 340 : 196, height: expanded ? 280 : 80 }}><PillWindow {...props("Ready")} expanded={expanded} /></div>
-    <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>{states.map(state => <div key={state}><p>{state}</p><div style={{ width: 340, height: 280 }}><PillWindow {...props(state)} expanded /></div></div>)}</div>
-  </div>;
+import type { BandSource } from "./Waveform";
+import "./pill.css";
+
+const noop = () => undefined;
+const samples: Array<[PillView, VoiceState, string]> = [
+  ["idle", "Ready", ""],
+  ["controls", "Ready", ""],
+  ["recording", "Recording", ""],
+  ["busy", "Processing", ""],
+  ["done", "Inserted", ""],
+  ["notice", "Copied", "Copied. Press Ctrl+V to paste."],
+  ["notice", "Error", "No default microphone input device is available. Connect one and try again."],
+];
+
+function Sample({ view, voice, notice }: { view: PillView; voice: VoiceState; notice: string }) {
+  const bands = useRef<BandSource>({ values: [0.1, 0.9, 0.75, 0.55, 0.62, 0.3, 0.42, 0.2, 0.1], notify: noop });
+  return (
+    <div style={{ ...PILL_REGIONS.notice, margin: 14 }}>
+      <PillWindow view={view} state={{ ...fallbackState, voice_state: voice, last_transcript: "text" }} notice={notice} seconds={74} bands={bands}
+        onHover={noop} onDrag={noop} onStart={noop} onStop={noop} onCancel={noop} onCopy={noop} onPaste={noop} onOpenMain={noop} />
+    </div>
+  );
 }
-createRoot(document.getElementById("root")!).render(<Preview />);
+
+createRoot(document.getElementById("root")!).render(
+  <div style={{ display: "flex" }}>
+    {["#f6f5f1", "#1d1f21", "linear-gradient(135deg,#3f6d8a,#c98f5a)"].map((background) => (
+      <div key={background} style={{ background, padding: 6 }}>
+        {samples.map(([view, voice, notice]) => <Sample key={view + voice} view={view} voice={voice} notice={notice} />)}
+      </div>
+    ))}
+  </div>,
+);

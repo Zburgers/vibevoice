@@ -1,30 +1,101 @@
+<div align="center">
+
+<img src="docs/assets/icon.svg" width="112" alt="VibeVoice icon">
+
 # VibeVoice
 
-Local-first desktop voice input for developers. VibeVoice records from your microphone, transcribes with a local `whisper.cpp` engine, cleans developer terminology, and copies or pastes the result into the focused app.
+**Talk instead of typing. Your words appear in whatever app you are using.**
 
-![VibeVoice control view](docs/assets/screenshots/vibevoice-control.png)
+Private voice dictation for people who talk to their editor, terminal and AI all day.<br>
+Everything runs on your computer.
 
-## Highlights
+[![Latest release](https://img.shields.io/github/v/release/Zburgers/vibevoice?label=release&color=0d0d0f)](https://github.com/Zburgers/vibevoice/releases/latest)
+[![CI](https://github.com/Zburgers/vibevoice/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Zburgers/vibevoice/actions/workflows/ci.yml)
+![Linux, Windows and macOS](https://img.shields.io/badge/Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-0d0d0f)
 
-- Native Tauri desktop app for Windows, Linux, and macOS
-- Configurable floating pill for quick dictation from any app
-- Local `whisper.cpp` transcription with automatic engine discovery
-- Developer dictionary cleanup for terms such as TypeScript, GitHub Actions, and PostgreSQL
-- Optional local transcript history, disabled by default for privacy
-- Diagnostics for engine, microphone, paste tooling, and release updates
-- Signed Tauri updater support through GitHub Releases when updater metadata is published
+[**Download**](https://github.com/Zburgers/vibevoice/releases/latest) · [Install guide](docs/INSTALL.md) · [What's new](docs/releases/v0.3.0.md) · [Roadmap](docs/ROADMAP.md)
 
-## Screens
+<img src="docs/assets/demo.webp" width="820" alt="The VibeVoice pill listens to a spoken sentence, then the finished text appears in a text box">
 
-![VibeVoice diagnostics view](docs/assets/screenshots/vibevoice-diagnostics.png)
+</div>
 
-![VibeVoice dictionary view](docs/assets/screenshots/vibevoice-library.png)
+## How it works
 
-## Quick Start
+1. Press <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Space</kbd> in any app.
+2. Talk. The small pill at the bottom of the screen shows that it hears you.
+3. Press it again. Your words are written where your cursor is.
 
-Download the installers from [the latest release](https://github.com/Zburgers/vibevoice/releases/latest). Windows packages target x64; Linux packages target x64; the macOS package targets Apple Silicon. In the Windows app, open Settings or Diagnostics to install the verified Whisper engine and verify/repair the default model. Linux/macOS engine setup remains manual; see [installation instructions](docs/INSTALL.md).
+Prefer to hold the key while you talk? That is one setting away.
 
-For development, install dependencies and run the desktop app:
+## Why VibeVoice
+
+- **Private.** Your voice is transcribed on your computer by [whisper.cpp](https://github.com/ggml-org/whisper.cpp). No account, no cloud.
+- **Fast on long dictations.** It writes while you are still talking. After a 90-second recording the wait dropped from 12.1 to 1.3 seconds ([how it was measured](docs/asr-performance.md)).
+- **Knows developer words.** "fast api" becomes FastAPI, "postgres" becomes PostgreSQL, and you can add your own words.
+- **Out of your way.** The pill never takes focus, and your clipboard is put back after each paste.
+- **Small.** The Linux package is about 7 MB. The speech model is a separate 148 MB download.
+
+## Five ways to write
+
+| Style | What you get |
+|---|---|
+| **Verbatim** | Your words exactly as they were heard. |
+| **Clean** | Your words as one tidy paragraph. |
+| **Polished** | No ums or repeats, with capitals and full stops fixed. |
+| **Prompt** | Polished text for an AI. Say "new line" or "bullet point" to lay it out. |
+| **Terminal** | One command line. It is only copied, so nothing runs by mistake. |
+
+## A closer look
+
+<table>
+<tr>
+<td width="50%"><img src="docs/assets/screenshots/recording.png" alt="Home while listening, with a live waveform"><br><b>Home</b>: record, copy or paste again, and switch style.</td>
+<td width="50%"><img src="docs/assets/screenshots/history.png" alt="History grouped by day with search"><br><b>History</b>: search, edit, paste again. Off until you turn it on.</td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/assets/screenshots/writing.png" alt="Writing settings with styles and word fixes"><br><b>Writing</b>: styles, tech terms and your own words.</td>
+<td width="50%"><img src="docs/assets/screenshots/setup.png" alt="Setup page with checks and a test dictation"><br><b>Setup</b>: one page that checks everything and lets you try it.</td>
+</tr>
+</table>
+
+## Install
+
+Get the file for your system from the [latest release](https://github.com/Zburgers/vibevoice/releases/latest). VibeVoice opens a setup page the first time and tells you what is missing.
+
+| System | File | Then |
+|---|---|---|
+| **Windows** 64-bit | `.exe` or `.msi` | In setup, choose **Install engine** and **Download model**. |
+| **macOS** 12 or newer, Intel or Apple Silicon | `.dmg` | Run `brew install whisper-cpp`, then choose **Download model**. |
+| **Fedora** | `.rpm` | Run the engine script below. |
+| **Debian, Ubuntu** | `.deb` | Run the engine script below. |
+| **Other Linux** | `.AppImage` | Run the engine script below. |
+
+On Linux, this builds the speech engine and downloads the model. It takes a few minutes and asks for your password if packages are missing:
+
+```bash
+git clone https://github.com/Zburgers/vibevoice.git
+bash vibevoice/scripts/install-engine.sh
+```
+
+> [!NOTE]
+> VibeVoice is not signed with a paid Apple or Microsoft certificate. macOS asks you to choose **Open Anyway** once in **System Settings > Privacy & Security**. Windows may show a SmartScreen warning: choose **More info**, then **Run anyway**.
+
+The [install guide](docs/INSTALL.md) has the details for each system, including pasting on Wayland.
+
+## Privacy
+
+- Audio is recorded to a temporary file on your computer and removed after it has been transcribed.
+- History is off by default. When it is on, it is saved only on your computer.
+- VibeVoice goes online only to check for updates and to download the engine, model or update you ask for.
+
+## Good to know
+
+- Dictation is in English for now. The default model is Whisper `base.en`.
+- On GNOME with Wayland, your desktop asks once before the shortcut works everywhere.
+
+## Build it yourself
+
+You need Node 22, Rust, and the [Tauri system packages](https://v2.tauri.app/start/prerequisites/).
 
 ```bash
 cd app
@@ -32,68 +103,11 @@ npm install
 npm run tauri dev
 ```
 
-Install or verify the local Whisper engine:
+Before opening a pull request:
 
 ```bash
-bash scripts/install-engine.sh
-bash scripts/check-system.sh
+cd app && npm test && npm run build
+cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-Windows setup:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-windows.ps1
-```
-
-See [docs/INSTALL.md](docs/INSTALL.md) for complete platform setup and installer details.
-
-## App Model
-
-VibeVoice has two windows:
-
-- Main app: Control, Settings, Library, and Diagnostics.
-- Pill window: a compact floating recorder with drag, expand, paste-again, and app-open controls.
-
-The recording pipeline is:
-
-```text
-hotkey or pill -> microphone capture -> local WAV -> whisper-cli -> cleanup -> clipboard/paste -> optional local history
-```
-
-Settings default to `auto` for both the Whisper binary and model path. The backend resolves explicit paths, environment variables, app-data engine installs, and legacy `~/tools/whisper.cpp` installs.
-Project-local engines require an explicit path or engine environment variable; automatic discovery does not execute binaries from the launch directory.
-
-From 0.2.8, Settings and Diagnostics also include **Whisper components**: update
-the recommended Windows engine or verify/repair the default English model, with
-verified downloads, progress, cancellation and preserved previous engine files.
-
-## Privacy
-
-VibeVoice is local-first. Audio is recorded to a temporary local WAV, transcribed locally, and removed after processing. Transcript history is opt-in and stored as atomically replaced local JSON with a recovery backup when enabled.
-On Unix, recording workspaces use the account's cache directory under `vibevoice/recordings`; application state and exports use private directories (0700) and new transcript files use 0600 permissions. Startup also reclaims eligible old recording artifacts only from a private, self-owned legacy temp directory. The legacy `vp` CLI uses a separate private temporary directory for each run and cleans it on exit.
-
-## Updates
-
-Diagnostics checks GitHub Releases and keeps the in-app updater available for all users. When a release includes signed updater metadata, VibeVoice can download and install it from the app. If updater metadata is unavailable, Diagnostics opens the release page for a manual installer.
-
-## Release Notes
-
-- Latest: [VibeVoice 0.2.8](docs/releases/v0.2.8.md)
-- Previous: [VibeVoice 0.2.7](docs/releases/v0.2.7.md)
-
-## Development Checks
-
-```bash
-npm --prefix app run build
-cd app/src-tauri
-cargo fmt --check
-cargo check --no-default-features
-cargo test --no-default-features
-```
-
-## Documentation
-
-- [Architecture](docs/ARCHITECTURE.md)
-- [Install](docs/INSTALL.md)
-- [MVP Notes](docs/VIBEVOICE_MVP.md)
+Built with [Tauri](https://tauri.app), Rust, React and [whisper.cpp](https://github.com/ggml-org/whisper.cpp). Read more in [Architecture](docs/ARCHITECTURE.md) and [Speech performance](docs/asr-performance.md).

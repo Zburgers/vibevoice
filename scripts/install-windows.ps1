@@ -156,7 +156,7 @@ function Ensure-WhisperCpp {
   function Verify-WhisperCheckout {
     $actual = (& $script:GitExe -C $EngineRoot rev-parse HEAD).Trim()
     if ($actual -ne $WhisperCommit) {
-      throw "Refusing unverified whisper.cpp checkout: $actual"
+      throw "Refusing unverified whisper.cpp checkout: $actual. $EngineRoot does not match $WhisperRef. Set VIBEVOICE_ENGINE_DIR to an empty directory to install the current version."
     }
   }
 

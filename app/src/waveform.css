@@ -1,0 +1,29 @@
+/* Whole-pixel lines and gaps, so no line ever looks thinner than its neighbours. */
+.waveform {
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.waveform i {
+  width: 1px;
+  height: 100%;
+  flex: none;
+  background: currentColor;
+  transform: scaleY(0.1);
+}
+
+.waveform.is-working i {
+  animation: waveform-sweep 1.3s ease-in-out infinite;
+  animation-delay: calc(var(--i) * 45ms - 1.3s);
+}
+
+@keyframes waveform-sweep {
+  0%, 60%, 100% { transform: scaleY(0.12); opacity: 0.45; }
+  30% { transform: scaleY(0.6); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .waveform.is-working i { animation: none; transform: scaleY(0.3); }
+}
