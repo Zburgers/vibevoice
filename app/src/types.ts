@@ -156,7 +156,7 @@ export type UpdateStatus = {
 };
 
 export const fallbackState: AppState = {
-  app_version: "0.2.82",
+  app_version: "0.3.0",
   voice_state: "Ready",
   settings: {
     whisper_binary_path: "auto",
