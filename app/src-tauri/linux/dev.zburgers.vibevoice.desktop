@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=VibeVoice
+Comment=Local-first desktop voice input for developers
+Exec=vibevoice
+Icon=vibevoice
+Terminal=false
+NoDisplay=true

@@ -27,10 +27,12 @@ libc = "0.2"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.10.9"
-zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tauri-plugin-updater = "^2"
 tauri-plugin-process = "^2"
+# Newer releases need Tauri 2.12; keep the qualified 2.11 runtime.
+tauri-plugin-single-instance = "=2.4.3"
 tauri-plugin-opener = "2"
 tauri-plugin-autostart = "=2.5.1"
 tauri-plugin-dialog = "=2.4.0"
@@ -44,8 +46,17 @@ cpal = "0.15"
 winreg = "0.55"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = "=0.13.2"
 wl-clipboard-rs = "=0.9.3"
+arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
+ashpd = { version = "0.11.1", default-features = false, features = ["async-std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+gtk = "0.18"
+tokio = { version = "1", default-features = false, features = ["time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
