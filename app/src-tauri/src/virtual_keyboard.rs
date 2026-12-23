@@ -159,7 +159,9 @@ mod tests {
         let mut written = Vec::new();
         send_paste_keys(&mut written).unwrap();
         let keys: Vec<_> = written
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .map(|event| {
                 (
                     u16::from_ne_bytes([event[16], event[17]]),

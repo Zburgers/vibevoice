@@ -333,8 +333,10 @@ pub(super) fn read_new_samples(file: &mut fs::File, samples: &mut Vec<i16>) -> R
         .map_err(|error| format!("Could not read the recording: {error}"))?;
     samples.extend(
         bytes
-            .chunks_exact(2)
-            .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
+            .as_chunks()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair)),
     );
     Ok(())
 }
