@@ -11,7 +11,8 @@ mkdir -p "$out"
 codesign --verify --deep --strict --verbose=2 "$app"
 codesign --display --entitlements - "$app" 2>/dev/null | grep -q audio-input
 /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$app/Contents/Info.plist"
-lipo "$binary" -verify_arch arm64 x86_64
+lipo "$binary" -verify_arch arm64
+lipo "$binary" -verify_arch x86_64
 
 open -n "$app"
 for _ in $(seq 1 20); do
