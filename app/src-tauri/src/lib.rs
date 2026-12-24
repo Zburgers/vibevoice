@@ -995,12 +995,13 @@ async fn stop_recording(
     window: WebviewWindow,
 ) -> Result<(), String> {
     authorize_window(&window, &["main", "pill"])?;
-    stop_recording_impl(app, data).await
+    stop_recording_impl(app, data, None).await
 }
 
 async fn stop_recording_impl(
     app: AppHandle,
     data: tauri::State<'_, AppData>,
+    expected_spectrum: Option<&SharedSpectrum>,
 ) -> Result<(), String> {
     let stop_started = Instant::now();
     let lifecycle = data.lifecycle.lock().map_err(|error| error.to_string())?;
@@ -1009,6 +1010,9 @@ async fn stop_recording_impl(
     }
     let mut session = {
         let mut runtime = data.runtime.lock().map_err(|error| error.to_string())?;
+        if !stop_targets_recording(&runtime, expected_spectrum) {
+            return Ok(());
+        }
         // Stop during Preparing (#50): invalidate the outstanding start and
         // report success. The late preparation worker owns `generation` and
         // will stop/clean any already-acquired audio resources without ever
@@ -1163,6 +1167,13 @@ fn request_transcription_cancel(current: &Mutex<Option<Arc<AtomicBool>>>) -> Res
     };
     cancel.store(true, Ordering::Relaxed);
     Ok(true)
+}
+
+fn stop_targets_recording(
+    _runtime: &RuntimeState,
+    _expected_spectrum: Option<&SharedSpectrum>,
+) -> bool {
+    true
 }
 
 fn stop_is_idempotent_noop(runtime: &RuntimeState) -> bool {
@@ -2554,7 +2565,12 @@ fn spawn_meter_emitter(
                     // lock that stopping needs, so stop from elsewhere.
                     let app = app.clone();
                     async_runtime::spawn(async move {
-                        let _ = stop_recording_impl(app.clone(), app.state::<AppData>()).await;
+                        let _ = stop_recording_impl(
+                            app.clone(),
+                            app.state::<AppData>(),
+                            Some(&spectrum),
+                        )
+                        .await;
                     });
                     break;
                 }
