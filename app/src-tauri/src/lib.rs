@@ -1170,10 +1170,15 @@ fn request_transcription_cancel(current: &Mutex<Option<Arc<AtomicBool>>>) -> Res
 }
 
 fn stop_targets_recording(
-    _runtime: &RuntimeState,
-    _expected_spectrum: Option<&SharedSpectrum>,
+    runtime: &RuntimeState,
+    expected_spectrum: Option<&SharedSpectrum>,
 ) -> bool {
-    true
+    expected_spectrum.is_none_or(|expected| {
+        runtime
+            .recording
+            .as_ref()
+            .is_some_and(|session| Arc::ptr_eq(&session.spectrum, expected))
+    })
 }
 
 fn stop_is_idempotent_noop(runtime: &RuntimeState) -> bool {
