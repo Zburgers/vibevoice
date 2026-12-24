@@ -214,8 +214,27 @@ pub(super) async fn set_pill_region(
     }
     let width = width.clamp(1.0, MAX_WIDTH);
     let height = height.clamp(1.0, MAX_HEIGHT);
-    let anchor = current_anchor(&app, &window)?;
-    apply_region(&window, anchor, width, height)
+    #[cfg(target_os = "linux")]
+    {
+        let anchor = current_anchor(&app, &window)?;
+        apply_region(&window, anchor, width, height)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (sender, mut receiver) = async_runtime::channel(1);
+        let target = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let result = current_anchor(&app, &target)
+                    .and_then(|anchor| apply_region(&target, anchor, width, height));
+                let _ = sender.try_send(result);
+            })
+            .map_err(|error| error.to_string())?;
+        receiver
+            .recv()
+            .await
+            .ok_or("The pill window did not respond.")?
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -323,6 +342,30 @@ mod tests {
         let dragged = Anchor { x: 2500, y: 600 };
         assert!(placement.observe(dragged));
         assert_eq!(placement.wanted, dragged);
+    }
+
+    #[test]
+    fn resizing_around_a_drag_only_saves_the_dragged_anchor() {
+        let initial = Anchor { x: 3800, y: 1070 };
+        let dragged = Anchor { x: 2500, y: 600 };
+        let mut placement = Placement {
+            wanted: initial,
+            seen: initial,
+        };
+
+        for width in [300, 56, 300] {
+            let size = PhysicalSize::new(width, 56);
+            placement.seen = anchor_of(origin(placement.wanted, size, AREA), size);
+            assert!(!placement.observe(placement.seen));
+            assert_eq!(placement.wanted, initial);
+        }
+
+        assert!(placement.observe(dragged));
+        let size = PhysicalSize::new(56, 20);
+        assert_eq!(
+            anchor_of(origin(placement.wanted, size, AREA), size),
+            dragged
+        );
     }
 
     #[test]
