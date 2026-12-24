@@ -264,6 +264,17 @@ pub(super) fn execute_insertion_transaction(
             ..InsertionReport::default()
         };
     }
+    #[cfg(target_os = "macos")]
+    if should_paste {
+        if let Err(error) = &snapshot {
+            return InsertionReport {
+                outcome: InsertionOutcome::Failed,
+                error: Some(error.clone()),
+                ..InsertionReport::default()
+            };
+        }
+    }
+
     let mut report = InsertionReport::default();
     if !should_paste {
         report.paste_status = "not_requested".to_string();
