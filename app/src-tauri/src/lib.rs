@@ -2934,6 +2934,49 @@ mod tests {
     }
 
     #[test]
+    fn stale_interruption_does_not_cancel_a_new_preparation() {
+        let mut runtime = RuntimeState::default();
+        try_claim_preparation_slot(&mut runtime, 2).unwrap();
+
+        assert!(!stop_targets_recording(&runtime, Some(&empty_spectrum())));
+        assert!(is_preparation_current(&runtime, 2));
+        assert!(stop_targets_recording(&runtime, None));
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn stale_interruption_does_not_stop_a_new_recording() {
+        let interrupted_spectrum = empty_spectrum();
+        let current_spectrum = empty_spectrum();
+        let (writer_tx, _writer_rx) = audio_writer::AudioQueue::new(1);
+        let runtime = RuntimeState {
+            voice_state: VoiceState::Recording,
+            recording: Some(RecordingSession {
+                audio_path: PathBuf::new(),
+                output_prefix: PathBuf::new(),
+                started: Instant::now(),
+                started_at: Utc::now(),
+                stream: None,
+                writer_tx,
+                writer_thread: None,
+                stream_failed: Arc::new(AtomicBool::new(false)),
+                mic_level: Arc::new(AtomicU32::new(0)),
+                spectrum: Arc::clone(&current_spectrum),
+                live: None,
+                interrupted: false,
+            }),
+            ..RuntimeState::default()
+        };
+
+        assert!(!stop_targets_recording(
+            &runtime,
+            Some(&interrupted_spectrum)
+        ));
+        assert!(stop_targets_recording(&runtime, Some(&current_spectrum)));
+        assert!(stop_targets_recording(&runtime, None));
+    }
+
+    #[test]
     fn late_cancel_after_transcription_commit_is_a_no_op() {
         let current = Mutex::new(None);
         // The worker clears the slot when it claims insertion. A Cancel that
