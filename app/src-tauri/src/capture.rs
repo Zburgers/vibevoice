@@ -11,15 +11,8 @@ pub(super) fn default_input_device_available() -> bool {
     recorder_command().is_some()
 }
 
-pub(super) fn start_audio_capture(
-    audio_path: PathBuf,
-    output_prefix: PathBuf,
-) -> Result<RecordingSession, String> {
-    start_audio_capture_impl(audio_path, output_prefix)
-}
-
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-pub(super) fn start_audio_capture_impl(
+pub(super) fn start_audio_capture(
     audio_path: PathBuf,
     output_prefix: PathBuf,
 ) -> Result<RecordingSession, String> {
@@ -150,7 +143,7 @@ pub(super) fn start_audio_capture_impl(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn start_audio_capture_impl(
+pub(super) fn start_audio_capture(
     audio_path: PathBuf,
     output_prefix: PathBuf,
 ) -> Result<RecordingSession, String> {
@@ -270,12 +263,8 @@ pub(super) fn start_recording_stream(session: &RecordingSession) -> Result<(), S
         .map_err(|error| format!("Recording failed to start: {error}"))
 }
 
-pub(super) fn stop_audio_capture(session: &mut RecordingSession) -> Result<(), String> {
-    stop_audio_capture_impl(session)
-}
-
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-pub(super) fn stop_audio_capture_impl(session: &mut RecordingSession) -> Result<(), String> {
+pub(super) fn stop_audio_capture(session: &mut RecordingSession) -> Result<(), String> {
     // Drop joins the native callback worker before the writer's Stop sentinel.
     // Pause alone does not establish callback completion; late samples could
     // otherwise arrive behind Stop and be discarded.
@@ -290,7 +279,7 @@ pub(super) fn stop_audio_capture_impl(session: &mut RecordingSession) -> Result<
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn stop_audio_capture_impl(session: &mut RecordingSession) -> Result<(), String> {
+pub(super) fn stop_audio_capture(session: &mut RecordingSession) -> Result<(), String> {
     stop_linux_recorder(&mut session.recorder_process)
 }
 
@@ -412,7 +401,7 @@ pub(super) fn stop_linux_recorder(child: &mut Child) -> Result<(), String> {
         {
             // The leader exited gracefully, but forked grandchildren may still
             // be alive in the recorder's private process group (see
-            // `start_audio_capture_impl`). Sweep the group best-effort so no
+            // `start_audio_capture`). Sweep the group best-effort so no
             // recorder descendant survives shutdown; ESRCH (group already
             // gone) is the expected common case and is ignored.
             unsafe {
