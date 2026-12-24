@@ -120,6 +120,26 @@ describe("first run", () => {
     expect(await screen.findByRole("navigation", { name: "Views" })).toBeVisible();
     await waitFor(() => expect(saved.settings.onboarding_complete).toBe(true));
   });
+  it("reports a failed setup retry after an earlier successful dictation", async () => {
+    saved.settings.onboarding_complete = false;
+    render(<App />);
+    const box = await screen.findByRole("textbox", { name: "Try it" });
+    saved.voice_state = "Recording";
+    await emit("vibevoice-state-changed");
+    saved.voice_state = "Copied";
+    await emit("vibevoice-state-changed");
+    fireEvent.change(box, { target: { value: "First dictation" } });
+    expect(screen.getByText(/That works/)).toBeVisible();
+
+    saved.voice_state = "Recording";
+    await emit("vibevoice-state-changed");
+    saved.voice_state = "Error";
+    saved.last_error = "Nothing was heard. Try again.";
+    await emit("vibevoice-state-changed");
+    expect(screen.getByText(saved.last_error)).toBeVisible();
+    expect(screen.queryByText(/That works/)).toBeNull();
+  });
+
   it("can be opened again from Settings", async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));

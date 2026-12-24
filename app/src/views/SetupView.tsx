@@ -24,7 +24,12 @@ function TestDictation({ state, disabled, onPrimary, onCopyInstead }: { state: A
   const [tried, setTried] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
   const busy = isBusy(state);
-  useEffect(() => { if (busy) setTried(true); }, [busy]);
+  useEffect(() => {
+    if (busy) {
+      setTried(true);
+      setText("");
+    }
+  }, [busy]);
 
   let result: ReactNode = <p>Click in the box, press your shortcut, say something, then press it again.</p>;
   if (state.voice_state === "Recording") result = <p>Listening. {state.settings.recording_mode === "hold" ? "Let go" : "Press the shortcut again"} when you are done.</p>;
