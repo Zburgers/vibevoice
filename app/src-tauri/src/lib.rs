@@ -2882,6 +2882,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building VibeVoice");
     app.run(|app, event| {
+        // The Dock icon. The system does nothing by itself while the pill is visible.
+        #[cfg(target_os = "macos")]
+        if matches!(event, tauri::RunEvent::Reopen { .. }) {
+            show_main_window_or_log(app);
+        }
         if matches!(
             event,
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
