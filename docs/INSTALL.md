@@ -20,9 +20,17 @@ For Intel and Apple Silicon Macs with macOS 12 or newer. The app is not notarize
 3. Open **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**.
 4. In Terminal, run `brew install whisper-cpp`. VibeVoice finds it by itself.
 5. In VibeVoice, choose **Download model**, then allow the microphone when asked.
-6. To let it paste, choose **Allow pasting** and follow the macOS prompt to grant VibeVoice permission to send keystrokes.
+6. To let it paste, choose **Allow pasting**. The setting is under **Privacy & Security**, and its name depends on your macOS version:
 
-If pasting stops after an update, choose **Allow pasting** again. macOS may show the app under **Privacy & Security > System & App Protection Override** on macOS 27.3 or under **Accessibility** on older versions. If your version offers a remove button for an old VibeVoice entry, remove that entry before requesting access again.
+   | macOS | Setting | What to do |
+   |---|---|---|
+   | 27.3 or newer | **System & App Protection Override** | Click **+** and add VibeVoice. Then choose the apps you dictate into and set each to **At Any Time**. |
+   | 27.0 to 27.2 | **Device Control and Data Access** | Turn VibeVoice on. |
+   | 26 or older | **Accessibility** | Turn VibeVoice on. |
+
+On macOS 27.3 you can choose **Override System Protections** instead, which allows every app. With **Ask First**, macOS asks when you first dictate into an app, and that first text is only copied.
+
+After an update macOS may stop VibeVoice from pasting even though it still looks allowed. Remove it from that list with the minus button, then choose **Allow pasting** again.
 
 ## Linux
 
