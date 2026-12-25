@@ -995,12 +995,13 @@ async fn stop_recording(
     window: WebviewWindow,
 ) -> Result<(), String> {
     authorize_window(&window, &["main", "pill"])?;
-    stop_recording_impl(app, data).await
+    stop_recording_impl(app, data, None).await
 }
 
 async fn stop_recording_impl(
     app: AppHandle,
     data: tauri::State<'_, AppData>,
+    expected_spectrum: Option<&SharedSpectrum>,
 ) -> Result<(), String> {
     let stop_started = Instant::now();
     let lifecycle = data.lifecycle.lock().map_err(|error| error.to_string())?;
@@ -1009,6 +1010,9 @@ async fn stop_recording_impl(
     }
     let mut session = {
         let mut runtime = data.runtime.lock().map_err(|error| error.to_string())?;
+        if !stop_targets_recording(&runtime, expected_spectrum) {
+            return Ok(());
+        }
         // Stop during Preparing (#50): invalidate the outstanding start and
         // report success. The late preparation worker owns `generation` and
         // will stop/clean any already-acquired audio resources without ever
@@ -1163,6 +1167,18 @@ fn request_transcription_cancel(current: &Mutex<Option<Arc<AtomicBool>>>) -> Res
     };
     cancel.store(true, Ordering::Relaxed);
     Ok(true)
+}
+
+fn stop_targets_recording(
+    runtime: &RuntimeState,
+    expected_spectrum: Option<&SharedSpectrum>,
+) -> bool {
+    expected_spectrum.is_none_or(|expected| {
+        runtime
+            .recording
+            .as_ref()
+            .is_some_and(|session| Arc::ptr_eq(&session.spectrum, expected))
+    })
 }
 
 fn stop_is_idempotent_noop(runtime: &RuntimeState) -> bool {
@@ -2554,7 +2570,12 @@ fn spawn_meter_emitter(
                     // lock that stopping needs, so stop from elsewhere.
                     let app = app.clone();
                     async_runtime::spawn(async move {
-                        let _ = stop_recording_impl(app.clone(), app.state::<AppData>()).await;
+                        let _ = stop_recording_impl(
+                            app.clone(),
+                            app.state::<AppData>(),
+                            Some(&spectrum),
+                        )
+                        .await;
                     });
                     break;
                 }
@@ -2915,6 +2936,49 @@ mod tests {
         assert!(stop_is_idempotent_noop(&runtime));
         assert!(matches!(runtime.voice_state, VoiceState::Ready));
         assert!(runtime.last_error.is_none());
+    }
+
+    #[test]
+    fn stale_interruption_does_not_cancel_a_new_preparation() {
+        let mut runtime = RuntimeState::default();
+        try_claim_preparation_slot(&mut runtime, 2).unwrap();
+
+        assert!(!stop_targets_recording(&runtime, Some(&empty_spectrum())));
+        assert!(is_preparation_current(&runtime, 2));
+        assert!(stop_targets_recording(&runtime, None));
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn stale_interruption_does_not_stop_a_new_recording() {
+        let interrupted_spectrum = empty_spectrum();
+        let current_spectrum = empty_spectrum();
+        let (writer_tx, _writer_rx) = audio_writer::AudioQueue::new(1);
+        let runtime = RuntimeState {
+            voice_state: VoiceState::Recording,
+            recording: Some(RecordingSession {
+                audio_path: PathBuf::new(),
+                output_prefix: PathBuf::new(),
+                started: Instant::now(),
+                started_at: Utc::now(),
+                stream: None,
+                writer_tx,
+                writer_thread: None,
+                stream_failed: Arc::new(AtomicBool::new(false)),
+                mic_level: Arc::new(AtomicU32::new(0)),
+                spectrum: Arc::clone(&current_spectrum),
+                live: None,
+                interrupted: false,
+            }),
+            ..RuntimeState::default()
+        };
+
+        assert!(!stop_targets_recording(
+            &runtime,
+            Some(&interrupted_spectrum)
+        ));
+        assert!(stop_targets_recording(&runtime, Some(&current_spectrum)));
+        assert!(stop_targets_recording(&runtime, None));
     }
 
     #[test]
