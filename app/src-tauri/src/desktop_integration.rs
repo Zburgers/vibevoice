@@ -106,7 +106,11 @@ pub(super) async fn request_paste_permission(
     #[cfg(not(target_os = "linux"))]
     {
         #[cfg(target_os = "macos")]
-        macos_paste::ask_permission();
+        if !macos_paste::ask_permission() {
+            app.opener()
+                .open_url(macos_paste::SETTINGS_PAGE, None::<&str>)
+                .map_err(|error| format!("Could not open System Settings: {error}"))?;
+        }
         emit_state_changed(&app);
         Ok(())
     }

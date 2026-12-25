@@ -347,12 +347,15 @@ pub(super) fn execute_insertion_transaction(
 
 #[cfg(target_os = "macos")]
 fn paste_from_clipboard(_app: &AppHandle) -> Result<String, PasteError> {
-    if !macos_paste::is_allowed() {
-        return Err(PasteError::NotReady(
+    macos_paste::paste().map_err(|refusal| match refusal {
+        macos_paste::Refusal::NotAllowed => PasteError::NotReady(
             "Copied. Press Cmd+V to paste, or choose Allow pasting in VibeVoice.".into(),
-        ));
-    }
-    macos_paste::paste().map_err(PasteError::Failed)
+        ),
+        macos_paste::Refusal::NotInThisApp => PasteError::NotReady(
+            "Copied. Press Cmd+V. macOS does not let VibeVoice paste in this app yet.".into(),
+        ),
+        macos_paste::Refusal::Failed(error) => PasteError::Failed(error),
+    })
 }
 
 #[cfg(target_os = "windows")]
