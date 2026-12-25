@@ -84,7 +84,7 @@ pub(super) fn start_hotkey_worker(app: &AppHandle) {
                 Err(_) => None,
             };
             let _ = match action {
-                Some(HotkeyAction::Start) => start_recording_impl(app.clone(), data),
+                Some(HotkeyAction::Start) => begin_recording(app.clone(), data),
                 Some(HotkeyAction::Stop) => {
                     async_runtime::block_on(stop_recording_impl(app.clone(), data, None))
                 }

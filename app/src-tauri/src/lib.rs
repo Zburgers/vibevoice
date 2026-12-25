@@ -795,10 +795,6 @@ async fn start_recording(
     window: WebviewWindow,
 ) -> Result<(), String> {
     authorize_window(&window, &["main", "pill"])?;
-    start_recording_impl(app, data)
-}
-
-fn start_recording_impl(app: AppHandle, data: tauri::State<'_, AppData>) -> Result<(), String> {
     begin_recording(app, data)
 }
 

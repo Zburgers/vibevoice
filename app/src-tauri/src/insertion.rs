@@ -19,6 +19,8 @@ const CLIPBOARD_NOT_KEPT: &str =
 /// The user's clipboard, waiting to be put back after a paste.
 pub(super) struct PendingRestore {
     transcript: String,
+    #[cfg(target_os = "macos")]
+    change_count: isize,
     snapshot: ClipboardSnapshot,
     due: Instant,
 }
@@ -31,21 +33,38 @@ pub(super) enum PasteError {
     Failed(String),
 }
 
-fn clipboard_holds(app: &AppHandle, text: &str) -> bool {
-    app.clipboard()
+fn clipboard_holds(app: &AppHandle, staged: &PendingRestore) -> bool {
+    let text_matches = app
+        .clipboard()
         .read_text()
-        .is_ok_and(|current| current == text)
+        .is_ok_and(|current| current == staged.transcript);
+    #[cfg(target_os = "macos")]
+    return staged.still_owns_clipboard(text_matches, macos_change_count());
+    #[cfg(not(target_os = "macos"))]
+    text_matches
+}
+
+#[cfg(target_os = "macos")]
+fn macos_change_count() -> isize {
+    objc2_app_kit::NSPasteboard::generalPasteboard().changeCount()
+}
+
+#[cfg(target_os = "macos")]
+impl PendingRestore {
+    fn still_owns_clipboard(&self, text_matches: bool, change_count: isize) -> bool {
+        text_matches && self.change_count == change_count
+    }
 }
 
 /// A second paste may start while the first transcript is still on the
 /// clipboard. The user's own contents are then in the pending restore.
 fn take_snapshot(
     pending: &mut Option<PendingRestore>,
-    still_staged: impl FnOnce(&str) -> bool,
+    still_staged: impl FnOnce(&PendingRestore) -> bool,
     read_clipboard: impl FnOnce() -> Result<ClipboardSnapshot, String>,
 ) -> Result<ClipboardSnapshot, String> {
     match pending.take() {
-        Some(previous) if still_staged(&previous.transcript) => Ok(previous.snapshot),
+        Some(previous) if still_staged(&previous) => Ok(previous.snapshot),
         _ => read_clipboard(),
     }
 }
@@ -55,11 +74,11 @@ fn take_snapshot(
 fn due_restore(
     pending: &mut Option<PendingRestore>,
     now: Instant,
-    still_staged: impl FnOnce(&str) -> bool,
+    still_staged: impl FnOnce(&PendingRestore) -> bool,
 ) -> Option<ClipboardSnapshot> {
     pending.as_ref().filter(|restore| restore.due <= now)?;
     let restore = pending.take()?;
-    still_staged(&restore.transcript).then_some(restore.snapshot)
+    still_staged(&restore).then_some(restore.snapshot)
 }
 
 fn schedule_restore(app: &AppHandle) {
@@ -181,12 +200,16 @@ pub(super) fn coordinate_insertion(
                 return insert_with_windows_unicode_input(text);
             }
         }
+        #[cfg(target_os = "macos")]
+        let staged_change_count = std::cell::Cell::new(0);
         Ok(execute_insertion_transaction(
             should_copy,
             should_paste,
             snapshot,
             || {
                 let copied = copy_to_clipboard(app, text)?;
+                #[cfg(target_os = "macos")]
+                staged_change_count.set(macos_change_count());
                 #[cfg(target_os = "linux")]
                 if should_paste {
                     platform_clipboard::set_primary_selection(text);
@@ -197,6 +220,8 @@ pub(super) fn coordinate_insertion(
             |snapshot| {
                 *pending = Some(PendingRestore {
                     transcript: text.to_string(),
+                    #[cfg(target_os = "macos")]
+                    change_count: staged_change_count.get(),
                     snapshot,
                     due: Instant::now() + CLIPBOARD_RESTORE_DELAY,
                 });
@@ -597,6 +622,8 @@ mod tests {
     fn pending(due: Instant) -> Option<PendingRestore> {
         Some(PendingRestore {
             transcript: "transcript".into(),
+            #[cfg(target_os = "macos")]
+            change_count: 7,
             snapshot: text("mine"),
             due,
         })
@@ -605,12 +632,30 @@ mod tests {
     #[test]
     fn restore_puts_back_the_old_clipboard_only_while_the_transcript_is_on_it() {
         let now = Instant::now();
-        let restored = due_restore(&mut pending(now), now, |staged| staged == "transcript");
+        let restored = due_restore(&mut pending(now), now, |staged| {
+            staged.transcript == "transcript"
+        });
         assert_eq!(restored, Some(text("mine")));
 
         let mut copied_since = pending(now);
         assert_eq!(due_restore(&mut copied_since, now, |_| false), None);
         assert!(copied_since.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_mac_copy_of_identical_text_prevents_restore() {
+        let now = Instant::now();
+        assert_eq!(
+            due_restore(&mut pending(now), now, |staged| staged
+                .still_owns_clipboard(true, 8)),
+            None
+        );
+        assert_eq!(
+            due_restore(&mut pending(now), now, |staged| staged
+                .still_owns_clipboard(true, 7)),
+            Some(text("mine"))
+        );
     }
 
     #[test]
