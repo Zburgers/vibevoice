@@ -91,6 +91,11 @@ const PASTE_HELPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Shorter recordings are an accidental tap, not speech.
 const MIN_RECORDING: Duration = Duration::from_millis(300);
 const NO_SPEECH_MESSAGE: &str = "No speech was heard.";
+const SILENT_MICROPHONE_MESSAGE: &str = if cfg!(target_os = "macos") {
+    "The microphone sent only silence. Unmute it, or allow it under Privacy & Security."
+} else {
+    "The microphone sent only silence. Check that it is not muted."
+};
 const DEFAULT_TRANSCRIPTION_TIMEOUT_SECONDS: u64 = 900;
 const FAST_MODEL_MAX_AUDIO_MS: u64 = 5_500;
 const MIN_TRANSCRIPTION_TIMEOUT_SECONDS: u64 = 30;
@@ -1325,7 +1330,7 @@ fn finish_recording(
 }
 
 fn validate_recording_audio(audio_path: &Path) -> Result<(), String> {
-    let reader = hound::WavReader::open(audio_path)
+    let mut reader = hound::WavReader::open(audio_path)
         .map_err(|error| format!("Recorded audio is invalid: {error}"))?;
     if reader.duration() == 0 {
         let guidance = if cfg!(target_os = "linux") {
@@ -1334,6 +1339,14 @@ fn validate_recording_audio(audio_path: &Path) -> Result<(), String> {
             "Check the microphone input."
         };
         return Err(format!("Recording captured no audio frames. {guidance}"));
+    }
+    // Whisper writes "You" for pure silence. A muted microphone sends that, and
+    // so does macOS when it keeps the microphone from the app.
+    if reader
+        .samples::<i16>()
+        .all(|sample| matches!(sample, Ok(0)))
+    {
+        return Err(SILENT_MICROPHONE_MESSAGE.to_string());
     }
     Ok(())
 }
@@ -3043,6 +3056,22 @@ mod tests {
         }
         writer.finalize().unwrap();
         assert_eq!(recording_audio_duration_ms(&path).unwrap(), 1000);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_recording_of_nothing_but_zeros_is_a_microphone_problem() {
+        let path = std::env::temp_dir().join(format!("vibevoice-silent-{}.wav", Uuid::new_v4()));
+        let mut samples = vec![0; 16_000];
+        write_wav(&path, &samples, 16_000).unwrap();
+        assert_eq!(
+            validate_recording_audio(&path).unwrap_err(),
+            SILENT_MICROPHONE_MESSAGE
+        );
+
+        samples[9_000] = 1;
+        write_wav(&path, &samples, 16_000).unwrap();
+        assert_eq!(validate_recording_audio(&path), Ok(()));
         fs::remove_file(path).unwrap();
     }
 
