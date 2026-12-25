@@ -67,6 +67,21 @@ describe("announcements and pasting", () => {
     await emit("vibevoice-state-changed");
     expect(screen.getByRole("status", { name: "Dictation status" })).toHaveTextContent("Listening");
   });
+  it("keeps a rejected Mac paste available for explicit copy", async () => {
+    saved.diagnostics.platform = "macos";
+    saved.voice_state = "Error";
+    saved.last_transcript = "Draft phrase";
+    saved.last_error = "Auto paste cannot safely restore rich clipboard formats.";
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Not pasted" })).toBeVisible();
+    expect(screen.getByText("Draft phrase")).toBeVisible();
+    expect(runtime.invoke.mock.calls.some(([command]) => command === "copy_text")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(runtime.invoke).toHaveBeenCalledWith("copy_text", { text: "Draft phrase" }));
+  });
+
   it("gets out of the way before pasting and comes back when it fails", async () => {
     saved.last_transcript = "Hello";
     render(<App />);
@@ -119,6 +134,52 @@ describe("first run", () => {
     fireEvent.click(screen.getByRole("button", { name: "Skip for now" }));
     expect(await screen.findByRole("navigation", { name: "Views" })).toBeVisible();
     await waitFor(() => expect(saved.settings.onboarding_complete).toBe(true));
+  });
+  it("reports a failed setup retry after an earlier successful dictation", async () => {
+    saved.settings.onboarding_complete = false;
+    render(<App />);
+    const box = await screen.findByRole("textbox", { name: "Try it" });
+    saved.voice_state = "Recording";
+    await emit("vibevoice-state-changed");
+    saved.voice_state = "Copied";
+    await emit("vibevoice-state-changed");
+    fireEvent.change(box, { target: { value: "First dictation" } });
+    expect(screen.getByText(/That works/)).toBeVisible();
+
+    saved.voice_state = "Recording";
+    await emit("vibevoice-state-changed");
+    saved.voice_state = "Error";
+    saved.last_error = "Nothing was heard. Try again.";
+    await emit("vibevoice-state-changed");
+    expect(screen.getByText(saved.last_error)).toBeVisible();
+    expect(screen.queryByText(/That works/)).toBeNull();
+  });
+
+  it("explains a failed retry instead of repeating the earlier transcript", async () => {
+    saved.settings.onboarding_complete = false;
+    render(<App />);
+    const box = await screen.findByRole("textbox", { name: "Try it" });
+    const finishAs = async (state: Partial<AppState>) => {
+      Object.assign(saved, { voice_state: "Recording", last_error: null });
+      await emit("vibevoice-state-changed");
+      Object.assign(saved, state);
+      await emit("vibevoice-state-changed");
+    };
+    await finishAs({ voice_state: "Inserted", last_transcript: "First dictation" });
+    fireEvent.change(box, { target: { value: "First dictation" } });
+
+    for (const [voice_state, last_error] of [["Ready", "No speech was heard."], ["Error", "Could not open microphone stream."]] as const) {
+      await finishAs({ voice_state, last_error });
+      expect(screen.getByText(last_error)).toBeVisible();
+      expect(screen.queryByText(/First dictation/)).toBeNull();
+    }
+    await finishAs({ voice_state: "Ready" });
+    expect(screen.getByText(/Click in the box/)).toBeVisible();
+
+    await finishAs({ voice_state: "Error", last_transcript: "Second dictation", last_error: "Not pasted. The clipboard holds a password." });
+    expect(screen.getByText(/Second dictation/)).toBeVisible();
+    expect(screen.getByText(/holds a password/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy instead" })).toBeVisible();
   });
   it("can be opened again from Settings", async () => {
     render(<App />);

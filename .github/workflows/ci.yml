@@ -135,6 +135,9 @@ jobs:
       - name: Verify native mixed Windows clipboard stays untouched
         if: runner.os == 'Windows'
         run: cargo test --locked --manifest-path app/src-tauri/Cargo.toml windows_mixed_clipboard_native_probe -- --ignored --test-threads=1
+      - name: Paste into another app on the Mac
+        if: runner.os == 'macOS'
+        run: cargo test --locked --manifest-path app/src-tauri/Cargo.toml command_v_reaches_the_app_in_front -- --ignored --nocapture --test-threads=1
       - name: Run native Clippy
         run: cargo clippy --locked --manifest-path app/src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Build the Windows app without publishing

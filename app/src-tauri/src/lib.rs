@@ -91,6 +91,11 @@ const PASTE_HELPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Shorter recordings are an accidental tap, not speech.
 const MIN_RECORDING: Duration = Duration::from_millis(300);
 const NO_SPEECH_MESSAGE: &str = "No speech was heard.";
+const SILENT_MICROPHONE_MESSAGE: &str = if cfg!(target_os = "macos") {
+    "The microphone sent only silence. Unmute it or allow it in Privacy settings."
+} else {
+    "The microphone sent only silence. Check that it is not muted."
+};
 const DEFAULT_TRANSCRIPTION_TIMEOUT_SECONDS: u64 = 900;
 const FAST_MODEL_MAX_AUDIO_MS: u64 = 5_500;
 const MIN_TRANSCRIPTION_TIMEOUT_SECONDS: u64 = 30;
@@ -255,6 +260,9 @@ enum ClipboardSnapshot {
     /// Every format as offered by the owner.
     #[cfg(target_os = "linux")]
     Formats(Vec<(String, Vec<u8>)>),
+    /// Every item, each in every format.
+    #[cfg(target_os = "macos")]
+    Items(Vec<Vec<(String, Vec<u8>)>>),
     Empty,
 }
 
@@ -795,10 +803,6 @@ async fn start_recording(
     window: WebviewWindow,
 ) -> Result<(), String> {
     authorize_window(&window, &["main", "pill"])?;
-    start_recording_impl(app, data)
-}
-
-fn start_recording_impl(app: AppHandle, data: tauri::State<'_, AppData>) -> Result<(), String> {
     begin_recording(app, data)
 }
 
@@ -995,12 +999,13 @@ async fn stop_recording(
     window: WebviewWindow,
 ) -> Result<(), String> {
     authorize_window(&window, &["main", "pill"])?;
-    stop_recording_impl(app, data).await
+    stop_recording_impl(app, data, None).await
 }
 
 async fn stop_recording_impl(
     app: AppHandle,
     data: tauri::State<'_, AppData>,
+    expected_spectrum: Option<&SharedSpectrum>,
 ) -> Result<(), String> {
     let stop_started = Instant::now();
     let lifecycle = data.lifecycle.lock().map_err(|error| error.to_string())?;
@@ -1009,6 +1014,9 @@ async fn stop_recording_impl(
     }
     let mut session = {
         let mut runtime = data.runtime.lock().map_err(|error| error.to_string())?;
+        if !stop_targets_recording(&runtime, expected_spectrum) {
+            return Ok(());
+        }
         // Stop during Preparing (#50): invalidate the outstanding start and
         // report success. The late preparation worker owns `generation` and
         // will stop/clean any already-acquired audio resources without ever
@@ -1165,6 +1173,18 @@ fn request_transcription_cancel(current: &Mutex<Option<Arc<AtomicBool>>>) -> Res
     Ok(true)
 }
 
+fn stop_targets_recording(
+    runtime: &RuntimeState,
+    expected_spectrum: Option<&SharedSpectrum>,
+) -> bool {
+    expected_spectrum.is_none_or(|expected| {
+        runtime
+            .recording
+            .as_ref()
+            .is_some_and(|session| Arc::ptr_eq(&session.spectrum, expected))
+    })
+}
+
 fn stop_is_idempotent_noop(runtime: &RuntimeState) -> bool {
     // Stop is idempotent once the recording has been handed to the
     // transcription worker or no recording session remains. A stale UI
@@ -1310,7 +1330,7 @@ fn finish_recording(
 }
 
 fn validate_recording_audio(audio_path: &Path) -> Result<(), String> {
-    let reader = hound::WavReader::open(audio_path)
+    let mut reader = hound::WavReader::open(audio_path)
         .map_err(|error| format!("Recorded audio is invalid: {error}"))?;
     if reader.duration() == 0 {
         let guidance = if cfg!(target_os = "linux") {
@@ -1319,6 +1339,14 @@ fn validate_recording_audio(audio_path: &Path) -> Result<(), String> {
             "Check the microphone input."
         };
         return Err(format!("Recording captured no audio frames. {guidance}"));
+    }
+    // Whisper writes "You" for pure silence. A muted microphone sends that, and
+    // so does macOS when it keeps the microphone from the app.
+    if reader
+        .samples::<i16>()
+        .all(|sample| matches!(sample, Ok(0)))
+    {
+        return Err(SILENT_MICROPHONE_MESSAGE.to_string());
     }
     Ok(())
 }
@@ -2554,7 +2582,12 @@ fn spawn_meter_emitter(
                     // lock that stopping needs, so stop from elsewhere.
                     let app = app.clone();
                     async_runtime::spawn(async move {
-                        let _ = stop_recording_impl(app.clone(), app.state::<AppData>()).await;
+                        let _ = stop_recording_impl(
+                            app.clone(),
+                            app.state::<AppData>(),
+                            Some(&spectrum),
+                        )
+                        .await;
                     });
                     break;
                 }
@@ -2849,6 +2882,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building VibeVoice");
     app.run(|app, event| {
+        // The Dock icon. The system does nothing by itself while the pill is visible.
+        #[cfg(target_os = "macos")]
+        if matches!(event, tauri::RunEvent::Reopen { .. }) {
+            show_main_window_or_log(app);
+        }
         if matches!(
             event,
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
@@ -2918,6 +2956,49 @@ mod tests {
     }
 
     #[test]
+    fn stale_interruption_does_not_cancel_a_new_preparation() {
+        let mut runtime = RuntimeState::default();
+        try_claim_preparation_slot(&mut runtime, 2).unwrap();
+
+        assert!(!stop_targets_recording(&runtime, Some(&empty_spectrum())));
+        assert!(is_preparation_current(&runtime, 2));
+        assert!(stop_targets_recording(&runtime, None));
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn stale_interruption_does_not_stop_a_new_recording() {
+        let interrupted_spectrum = empty_spectrum();
+        let current_spectrum = empty_spectrum();
+        let (writer_tx, _writer_rx) = audio_writer::AudioQueue::new(1);
+        let runtime = RuntimeState {
+            voice_state: VoiceState::Recording,
+            recording: Some(RecordingSession {
+                audio_path: PathBuf::new(),
+                output_prefix: PathBuf::new(),
+                started: Instant::now(),
+                started_at: Utc::now(),
+                stream: None,
+                writer_tx,
+                writer_thread: None,
+                stream_failed: Arc::new(AtomicBool::new(false)),
+                mic_level: Arc::new(AtomicU32::new(0)),
+                spectrum: Arc::clone(&current_spectrum),
+                live: None,
+                interrupted: false,
+            }),
+            ..RuntimeState::default()
+        };
+
+        assert!(!stop_targets_recording(
+            &runtime,
+            Some(&interrupted_spectrum)
+        ));
+        assert!(stop_targets_recording(&runtime, Some(&current_spectrum)));
+        assert!(stop_targets_recording(&runtime, None));
+    }
+
+    #[test]
     fn late_cancel_after_transcription_commit_is_a_no_op() {
         let current = Mutex::new(None);
         // The worker clears the slot when it claims insertion. A Cancel that
@@ -2980,6 +3061,22 @@ mod tests {
         }
         writer.finalize().unwrap();
         assert_eq!(recording_audio_duration_ms(&path).unwrap(), 1000);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_recording_of_nothing_but_zeros_is_a_microphone_problem() {
+        let path = std::env::temp_dir().join(format!("vibevoice-silent-{}.wav", Uuid::new_v4()));
+        let mut samples = vec![0; 16_000];
+        write_wav(&path, &samples, 16_000).unwrap();
+        assert_eq!(
+            validate_recording_audio(&path).unwrap_err(),
+            SILENT_MICROPHONE_MESSAGE
+        );
+
+        samples[9_000] = 1;
+        write_wav(&path, &samples, 16_000).unwrap();
+        assert_eq!(validate_recording_audio(&path), Ok(()));
         fs::remove_file(path).unwrap();
     }
 
@@ -3936,6 +4033,7 @@ mod tests {
         assert_eq!(*actions.borrow(), ["copy", "paste", "restore"]);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn unreadable_clipboard_does_not_block_the_paste() {
         let report = execute_insertion_transaction(

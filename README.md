@@ -13,7 +13,7 @@ Everything runs on your computer.
 [![CI](https://github.com/Zburgers/vibevoice/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Zburgers/vibevoice/actions/workflows/ci.yml)
 ![Linux, Windows and macOS](https://img.shields.io/badge/Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-0d0d0f)
 
-[**Download**](https://github.com/Zburgers/vibevoice/releases/latest) · [Install guide](docs/INSTALL.md) · [What's new](docs/releases/v0.3.0.md) · [Roadmap](docs/ROADMAP.md)
+[**Download**](https://github.com/Zburgers/vibevoice/releases/latest) · [Install guide](docs/INSTALL.md) · [What's new](docs/releases/v0.3.1.md) · [Roadmap](docs/ROADMAP.md)
 
 <img src="docs/assets/demo.webp" width="820" alt="The VibeVoice pill listens to a spoken sentence, then the finished text appears in a text box">
 
