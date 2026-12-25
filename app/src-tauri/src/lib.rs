@@ -255,6 +255,9 @@ enum ClipboardSnapshot {
     /// Every format as offered by the owner.
     #[cfg(target_os = "linux")]
     Formats(Vec<(String, Vec<u8>)>),
+    /// Every item, each in every format.
+    #[cfg(target_os = "macos")]
+    Items(Vec<Vec<(String, Vec<u8>)>>),
     Empty,
 }
 

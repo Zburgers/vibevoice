@@ -101,15 +101,15 @@ fn schedule_restore(app: &AppHandle) {
     track_thread(&app.state::<AppData>().worker_threads, restore);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "windows"))]
 fn snapshot_clipboard(app: &AppHandle) -> Result<ClipboardSnapshot, String> {
     platform_clipboard::snapshot(app)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
 fn snapshot_clipboard(app: &AppHandle) -> Result<ClipboardSnapshot, String> {
-    // Inspect formats before choosing a representation. On Windows this
-    // rejects rich/mixed data before arboard can silently select plain text.
+    // Inspect formats before choosing a representation. This rejects
+    // rich/mixed data before arboard can silently select plain text.
     let empty = platform_clipboard::is_empty()?;
     if empty {
         return Ok(ClipboardSnapshot::Empty);
@@ -134,7 +134,7 @@ fn snapshot_clipboard(app: &AppHandle) -> Result<ClipboardSnapshot, String> {
     )
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(target_os = "windows", test))]
 pub(super) fn snapshot_clipboard_contents(
     read_text: impl FnOnce() -> Result<String, String>,
     read_image: impl FnOnce() -> Result<ClipboardSnapshot, String>,
@@ -165,6 +165,8 @@ fn restore_clipboard(app: &AppHandle, snapshot: &ClipboardSnapshot) -> Result<()
             .map_err(|error| format!("Clipboard image restore failed: {error}")),
         #[cfg(target_os = "linux")]
         ClipboardSnapshot::Formats(formats) => platform_clipboard::restore(app, formats),
+        #[cfg(target_os = "macos")]
+        ClipboardSnapshot::Items(items) => platform_clipboard::restore(items),
         ClipboardSnapshot::Empty => app
             .clipboard()
             .clear()

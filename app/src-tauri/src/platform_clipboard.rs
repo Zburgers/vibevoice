@@ -1,4 +1,4 @@
-//! Native clipboard probes, and full snapshots on Linux.
+//! Full clipboard snapshots on Linux and macOS, and a native probe on Windows.
 
 #[cfg(target_os = "windows")]
 pub fn is_empty() -> Result<bool, String> {
@@ -7,9 +7,11 @@ pub fn is_empty() -> Result<bool, String> {
 
 #[cfg(target_os = "linux")]
 const SNAPSHOT_TIME: std::time::Duration = std::time::Duration::from_millis(700);
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+const SNAPSHOT_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub type Format = (String, Vec<u8>);
 
 /// Saves every format, so rich contents survive a paste.
@@ -52,26 +54,31 @@ fn wayland_formats(deadline: std::time::Instant) -> Option<Result<Vec<Format>, S
         Err(Error::MissingProtocol { .. } | Error::WaylandConnection(_)) => return None,
         Err(error) => return Some(Err(format!("Could not read the clipboard: {error}"))),
     };
-    Some(read_formats(formats_to_save(types), |name, limit| {
-        get_contents(clipboard, Seat::Unspecified, MimeType::Specific(name))
-            .map_err(|error| format!("Could not read the clipboard: {error}"))
-            .and_then(|(pipe, _)| read_until(pipe, deadline, limit))
-            .map(Some)
-    }))
+    let mut remaining = SNAPSHOT_BYTES;
+    Some(read_formats(
+        formats_to_save(types),
+        &mut remaining,
+        |name, limit| {
+            get_contents(clipboard, Seat::Unspecified, MimeType::Specific(name))
+                .map_err(|error| format!("Could not read the clipboard: {error}"))
+                .and_then(|(pipe, _)| read_until(pipe, deadline, limit))
+                .map(Some)
+        },
+    ))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_formats(
     names: Vec<String>,
+    remaining: &mut usize,
     mut read: impl FnMut(&str, usize) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Vec<Format>, String> {
-    let mut remaining = SNAPSHOT_BYTES;
     let mut formats = Vec::new();
     for name in names {
-        let Some(data) = read(&name, remaining)? else {
+        let Some(data) = read(&name, *remaining)? else {
             continue;
         };
-        remaining = remaining
+        *remaining = remaining
             .checked_sub(data.len())
             .ok_or("The clipboard is too large to save.")?;
         formats.push((name, data));
@@ -121,7 +128,8 @@ fn gtk_formats(
             .map(|target| target.name().to_string())
             .collect()
     })?;
-    read_formats(formats_to_save(targets), |name, _| {
+    let mut remaining = SNAPSHOT_BYTES;
+    read_formats(formats_to_save(targets), &mut remaining, |name, _| {
         // Only byte data can be handed back; the rest is X11 bookkeeping.
         gtk_request(app, name, deadline, |data| {
             (data.format() == 8 && data.length() >= 0).then(|| data.data())
@@ -152,9 +160,12 @@ fn gtk_restore(app: &tauri::AppHandle, formats: Vec<Format>) -> Result<(), Strin
 
 /// Apps offer one picture in many encodings and convert on request, which is
 /// slow; PNG alone is enough to bring it back.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn formats_to_save(types: Vec<String>) -> Vec<String> {
-    let has_png = types.iter().any(|name| name == "image/png");
+    const PNG: [&str; 2] = ["image/png", "public.png"];
+    let is_png = |name: &str| PNG.contains(&name);
+    let is_image = |name: &str| name.starts_with("image/") || name == "public.tiff";
+    let has_png = types.iter().any(|name| is_png(name));
     types
         .into_iter()
         .filter(|name| {
@@ -163,7 +174,7 @@ fn formats_to_save(types: Vec<String>) -> Vec<String> {
                 "TARGETS" | "TIMESTAMP" | "MULTIPLE" | "SAVE_TARGETS" | "DELETE" | "COMPOUND_TEXT"
             )
         })
-        .filter(|name| !has_png || !name.starts_with("image/") || name == "image/png")
+        .filter(|name| !has_png || !is_image(name) || is_png(name))
         .collect()
 }
 
@@ -229,80 +240,163 @@ pub fn set_primary_selection(text: &str) {
     }
 }
 
+/// How password managers mark a copied secret. They clear it themselves after
+/// a while, which a restored copy would escape.
 #[cfg(target_os = "macos")]
-pub fn is_empty() -> Result<bool, String> {
-    use objc2_app_kit::NSPasteboard;
-    let types = NSPasteboard::generalPasteboard().types();
-    let Some(types) = types.filter(|types| !types.is_empty()) else {
-        return Ok(true);
-    };
-    can_preserve_types(
-        &types
-            .iter()
-            .map(|name| name.to_string())
-            .collect::<Vec<_>>(),
-    )?;
-    Ok(false)
+const CONCEALED: &str = "org.nspasteboard.ConcealedType";
+
+/// Saves every item in every format, so rich text, pictures and files survive a
+/// paste. The app that owns the clipboard may render it only now, or hang, so
+/// the reading happens elsewhere and is not waited for forever.
+#[cfg(target_os = "macos")]
+pub fn snapshot(_app: &tauri::AppHandle) -> Result<super::ClipboardSnapshot, String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(read_items(&objc2_app_kit::NSPasteboard::generalPasteboard()));
+    });
+    receiver
+        .recv_timeout(SNAPSHOT_TIME)
+        .unwrap_or_else(|_| Err("The clipboard owner did not answer in time.".into()))
+        .map(|items| {
+            if items.is_empty() {
+                super::ClipboardSnapshot::Empty
+            } else {
+                super::ClipboardSnapshot::Items(items)
+            }
+        })
+        .map_err(|reason| format!("Not pasted. {reason} Your words are in VibeVoice."))
 }
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
-fn can_preserve_types(types: &[String]) -> Result<(), String> {
-    let payloads: Vec<&str> = types
+#[cfg(target_os = "macos")]
+pub fn restore(items: &[Vec<Format>]) -> Result<(), String> {
+    write_items(&objc2_app_kit::NSPasteboard::generalPasteboard(), items)
+}
+
+#[cfg(target_os = "macos")]
+fn read_items(pasteboard: &objc2_app_kit::NSPasteboard) -> Result<Vec<Vec<Format>>, String> {
+    const UNREADABLE: &str = "The clipboard could not be read.";
+    let change_count = pasteboard.changeCount();
+    let mut remaining = SNAPSHOT_BYTES;
+    let items = pasteboard
+        .pasteboardItems()
+        .ok_or(UNREADABLE)?
         .iter()
-        .map(String::as_str)
-        .filter(|name| !matches!(*name, "TARGETS" | "TIMESTAMP" | "MULTIPLE" | "SAVE_TARGETS"))
+        .map(|item| {
+            let types: Vec<String> = item.types().iter().map(|name| name.to_string()).collect();
+            if types.iter().any(|name| name == CONCEALED) {
+                return Err("The clipboard holds a password.".to_string());
+            }
+            let formats = read_formats(formats_to_save(types), &mut remaining, |name, _| {
+                match item.dataForType(&objc2_foundation::NSString::from_str(name)) {
+                    Some(data) => Ok(Some(data.to_vec())),
+                    // An app's private formats may be promises that only it can keep.
+                    None if !name.starts_with("public.") => Ok(None),
+                    None => Err(UNREADABLE.to_string()),
+                }
+            })?;
+            if formats.is_empty() {
+                return Err(UNREADABLE.to_string());
+            }
+            Ok(formats)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if pasteboard.changeCount() != change_count {
+        return Err("The clipboard changed while it was being saved.".to_string());
+    }
+    Ok(items)
+}
+
+#[cfg(target_os = "macos")]
+fn write_items(
+    pasteboard: &objc2_app_kit::NSPasteboard,
+    items: &[Vec<Format>],
+) -> Result<(), String> {
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::NSPasteboardItem;
+    use objc2_foundation::{NSArray, NSData, NSString};
+    let items: Vec<_> = items
+        .iter()
+        .map(|formats| {
+            let item = NSPasteboardItem::new();
+            for (name, data) in formats {
+                item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(name));
+            }
+            ProtocolObject::from_retained(item)
+        })
         .collect();
-    let text_only = !payloads.is_empty()
-        && payloads.iter().all(|name| {
-            matches!(
-                *name,
-                "UTF8_STRING"
-                    | "STRING"
-                    | "TEXT"
-                    | "COMPOUND_TEXT"
-                    | "public.utf8-plain-text"
-                    | "public.utf16-plain-text"
-                    | "public.text"
-                    | "NSStringPboardType"
-            ) || name.split(';').next() == Some("text/plain")
-        });
-    let image_only = !payloads.is_empty()
-        && payloads.iter().all(|name| {
-            matches!(
-                *name,
-                "image/png" | "public.png" | "public.tiff" | "NSTIFFPboardType"
-            )
-        });
-    if text_only || image_only {
+    pasteboard.clearContents();
+    if pasteboard.writeObjects(&NSArray::from_retained_slice(&items)) {
         Ok(())
     } else {
-        Err("Auto paste cannot safely restore rich, mixed, or private clipboard formats. The clipboard was left untouched. Your transcript is ready; use Copy transcript when you want to replace it.".into())
+        Err("The clipboard could not be put back.".to_string())
     }
 }
 
-#[cfg(all(test, unix))]
-mod format_tests {
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
     use super::*;
+    use objc2_app_kit::NSPasteboard;
+
+    fn format(name: &str, data: &[u8]) -> Format {
+        (name.to_string(), data.to_vec())
+    }
+
     #[test]
-    fn format_probe_accepts_plain_payloads_but_never_rich_mixed_or_unknown() {
-        for (names, allowed) in [
-            (
-                vec!["TARGETS", "UTF8_STRING", "text/plain;charset=utf-8"],
-                true,
-            ),
-            (vec!["image/png"], true),
-            (vec!["public.tiff", "public.png"], true),
-            (vec!["UTF8_STRING", "text/html"], false),
-            (vec!["UTF8_STRING", "image/png"], false),
-            (vec!["public.utf8-plain-text", "public.rtf"], false),
-            (vec!["TARGETS"], false),
-        ] {
-            assert_eq!(
-                can_preserve_types(&names.into_iter().map(String::from).collect::<Vec<_>>())
-                    .is_ok(),
-                allowed
-            );
+    fn rich_text_and_several_items_survive_a_paste() {
+        let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+        let copied = [
+            vec![
+                format("public.rtf", br"{\rtf1 {\b mine}}"),
+                format("public.html", b"<b>mine</b>"),
+                format("public.utf8-plain-text", b"mine"),
+            ],
+            vec![format("public.file-url", b"file:///tmp/mine.txt")],
+        ];
+        write_items(&pasteboard, &copied).unwrap();
+
+        let saved = read_items(&pasteboard).unwrap();
+        write_items(
+            &pasteboard,
+            &[vec![format("public.utf8-plain-text", b"transcript")]],
+        )
+        .unwrap();
+        write_items(&pasteboard, &saved).unwrap();
+
+        let restored = pasteboard.pasteboardItems().unwrap();
+        assert_eq!(restored.len(), copied.len());
+        for (item, formats) in restored.iter().zip(&copied) {
+            for (name, data) in formats {
+                let name = objc2_foundation::NSString::from_str(name);
+                assert_eq!(&item.dataForType(&name).unwrap().to_vec(), data);
+            }
         }
+    }
+
+    #[test]
+    fn a_copied_password_is_never_saved() {
+        let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+        let secret = vec![
+            format("public.utf8-plain-text", b"hunter2"),
+            format(CONCEALED, b""),
+        ];
+        write_items(&pasteboard, &[secret]).unwrap();
+        assert!(read_items(&pasteboard).unwrap_err().contains("password"));
+    }
+
+    #[test]
+    fn an_empty_clipboard_and_a_picture_are_understood() {
+        let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+        assert_eq!(read_items(&pasteboard).unwrap(), Vec::<Vec<Format>>::new());
+
+        let picture = vec![
+            format("public.tiff", b"big"),
+            format("public.png", b"small"),
+        ];
+        write_items(&pasteboard, &[picture]).unwrap();
+        assert_eq!(
+            read_items(&pasteboard).unwrap(),
+            [vec![format("public.png", b"small")]]
+        );
     }
 }
 
