@@ -92,7 +92,7 @@ const PASTE_HELPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MIN_RECORDING: Duration = Duration::from_millis(300);
 const NO_SPEECH_MESSAGE: &str = "No speech was heard.";
 const SILENT_MICROPHONE_MESSAGE: &str = if cfg!(target_os = "macos") {
-    "The microphone sent only silence. Unmute it, or allow it under Privacy & Security."
+    "The microphone sent only silence. Unmute it or allow it in Privacy settings."
 } else {
     "The microphone sent only silence. Check that it is not muted."
 };

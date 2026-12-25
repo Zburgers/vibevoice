@@ -256,7 +256,7 @@ pub fn snapshot(_app: &tauri::AppHandle) -> Result<super::ClipboardSnapshot, Str
     });
     receiver
         .recv_timeout(SNAPSHOT_TIME)
-        .unwrap_or_else(|_| Err("The clipboard owner did not answer in time.".into()))
+        .unwrap_or_else(|_| Err("The clipboard took too long.".into()))
         .map(|items| {
             if items.is_empty() {
                 super::ClipboardSnapshot::Empty
@@ -301,7 +301,7 @@ fn read_items(pasteboard: &objc2_app_kit::NSPasteboard) -> Result<Vec<Vec<Format
         })
         .collect::<Result<Vec<_>, _>>()?;
     if pasteboard.changeCount() != change_count {
-        return Err("The clipboard changed while it was being saved.".to_string());
+        return Err("The clipboard just changed.".to_string());
     }
     Ok(items)
 }
