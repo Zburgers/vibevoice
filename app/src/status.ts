@@ -26,6 +26,11 @@ export function isBusy(state: AppState) {
   return ["Preparing", "Recording", "Processing"].includes(state.voice_state);
 }
 
+/** The last dictation has text, but it did not reach the app. Other errors leave an older transcript in place. */
+export function pasteFailed(state: AppState) {
+  return state.voice_state === "Error" && Boolean(state.last_transcript) && pasteFailure.test(state.last_error ?? "");
+}
+
 export function describeStatus(state: AppState): Status {
   const error = state.last_error ?? "";
   switch (state.voice_state) {
@@ -44,7 +49,7 @@ export function describeStatus(state: AppState): Status {
     case "Copied":
       return { title: "Copied", detail: `Press ${pasteKeys(state.diagnostics.platform)} where you want your words.`, tone: "good" };
     case "Error":
-      if (state.last_transcript && pasteFailure.test(error)) {
+      if (pasteFailed(state)) {
         return {
           title: "Not pasted",
           detail: `Your words are safe below. Copy them, then press ${pasteKeys(state.diagnostics.platform)} where you want them.`,

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Check as CheckIcon, X } from "lucide-react";
 import { HotkeyField } from "../HotkeyField";
-import { blocksDictation, isBusy, setupChecks } from "../status";
+import { blocksDictation, isBusy, pasteFailed, setupChecks } from "../status";
 import type { Check, FixAction } from "../status";
 import type { AppState } from "../types";
 import { actionLabel } from "../types";
@@ -36,13 +36,13 @@ function TestDictation({ state, disabled, onPrimary, onCopyInstead }: { state: A
   else if (busy) result = <p>Writing it down.</p>;
   else if (tried && text.trim()) result = <p className="tone-good">That works. You can do the same in any app.</p>;
   else if (tried && state.voice_state === "Copied") result = <p>Copied. Paste it into the box to check it.</p>;
-  else if (tried && state.voice_state === "Error" && !state.last_transcript) result = <p className="tone-bad">{state.last_error || "Nothing was heard. Try again."}</p>;
-  else if (tried && state.last_transcript && state.settings.auto_paste) {
+  else if (tried && (pasteFailed(state) || (state.voice_state === "Inserted" && state.last_transcript))) {
     result = <>
       <p className="tone-bad">VibeVoice heard “{state.last_transcript}” but could not paste it.</p>
+      {state.last_error && <p>{state.last_error}</p>}
       <button type="button" className="secondary-action" onClick={onCopyInstead}>Copy instead</button>
     </>;
-  }
+  } else if (tried && (state.last_error || state.voice_state === "Error")) result = <p className="tone-bad">{state.last_error || "Nothing was heard. Try again."}</p>;
 
   return (
     <div className="try-it">
