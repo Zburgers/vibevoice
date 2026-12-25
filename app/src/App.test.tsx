@@ -67,6 +67,21 @@ describe("announcements and pasting", () => {
     await emit("vibevoice-state-changed");
     expect(screen.getByRole("status", { name: "Dictation status" })).toHaveTextContent("Listening");
   });
+  it("keeps a rejected Mac paste available for explicit copy", async () => {
+    saved.diagnostics.platform = "macos";
+    saved.voice_state = "Error";
+    saved.last_transcript = "Draft phrase";
+    saved.last_error = "Auto paste cannot safely restore rich clipboard formats.";
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Not pasted" })).toBeVisible();
+    expect(screen.getByText("Draft phrase")).toBeVisible();
+    expect(runtime.invoke.mock.calls.some(([command]) => command === "copy_text")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(runtime.invoke).toHaveBeenCalledWith("copy_text", { text: "Draft phrase" }));
+  });
+
   it("gets out of the way before pasting and comes back when it fails", async () => {
     saved.last_transcript = "Hello";
     render(<App />);

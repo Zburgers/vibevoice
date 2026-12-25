@@ -264,6 +264,17 @@ pub(super) fn execute_insertion_transaction(
             ..InsertionReport::default()
         };
     }
+    #[cfg(target_os = "macos")]
+    if should_paste {
+        if let Err(error) = &snapshot {
+            return InsertionReport {
+                outcome: InsertionOutcome::Failed,
+                error: Some(error.clone()),
+                ..InsertionReport::default()
+            };
+        }
+    }
+
     let mut report = InsertionReport::default();
     if !should_paste {
         report.paste_status = "not_requested".to_string();
@@ -560,6 +571,24 @@ pub(super) fn update_runtime_after_insertion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_paste_preserves_clipboard_when_snapshot_fails() {
+        let reason = "Auto paste cannot safely restore rich clipboard formats. Use Copy transcript to replace the clipboard.";
+        let report = execute_insertion_transaction(
+            true,
+            true,
+            Err(reason.into()),
+            || panic!("the existing clipboard must not be overwritten"),
+            || panic!("no transcript was staged for paste"),
+            |_| panic!("there is no snapshot to restore"),
+        );
+        assert_eq!(report.outcome, InsertionOutcome::Failed);
+        assert_eq!(report.copy_status, "not_attempted");
+        assert_eq!(report.paste_status, "not_attempted");
+        assert_eq!(report.error.as_deref(), Some(reason));
+    }
 
     fn text(value: &str) -> ClipboardSnapshot {
         ClipboardSnapshot::Text(value.to_string())

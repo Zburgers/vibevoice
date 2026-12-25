@@ -4000,6 +4000,7 @@ mod tests {
         assert_eq!(*actions.borrow(), ["copy", "paste", "restore"]);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn unreadable_clipboard_does_not_block_the_paste() {
         let report = execute_insertion_transaction(
