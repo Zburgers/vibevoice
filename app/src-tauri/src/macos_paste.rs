@@ -1,55 +1,27 @@
-//! Command-V through Quartz, and the Accessibility permission it needs.
+//! Command-V through Quartz and its event-posting permission.
 use std::ffi::c_void;
 
-#[link(name = "ApplicationServices", kind = "framework")]
+#[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    static kAXTrustedCheckOptionPrompt: *const c_void;
-    fn AXIsProcessTrusted() -> bool;
-    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
     fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *const c_void;
     fn CGEventSetFlags(event: *const c_void, flags: u64);
     fn CGEventPost(tap: u32, event: *const c_void);
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
-    static kCFBooleanTrue: *const c_void;
-    static kCFTypeDictionaryKeyCallBacks: c_void;
-    static kCFTypeDictionaryValueCallBacks: c_void;
-    fn CFDictionaryCreate(
-        allocator: *const c_void,
-        keys: *const *const c_void,
-        values: *const *const c_void,
-        count: isize,
-        key_callbacks: *const c_void,
-        value_callbacks: *const c_void,
-    ) -> *const c_void;
     fn CFRelease(value: *const c_void);
 }
 
-/// Whether the user allows VibeVoice to press keys (Accessibility).
 pub fn is_allowed() -> bool {
     // SAFETY: takes no arguments and only reads this process's permission.
-    unsafe { AXIsProcessTrusted() }
+    unsafe { CGPreflightPostEventAccess() }
 }
 
-/// Shows the system's own prompt, which leads to the right settings page.
 pub fn ask_permission() {
-    // SAFETY: the key and value are constants of the system frameworks, and
-    // the one-entry dictionary is checked for null and released once.
-    unsafe {
-        let options = CFDictionaryCreate(
-            std::ptr::null(),
-            &kAXTrustedCheckOptionPrompt,
-            &kCFBooleanTrue,
-            1,
-            &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks,
-        );
-        if !options.is_null() {
-            AXIsProcessTrustedWithOptions(options);
-            CFRelease(options);
-        }
-    }
+    // SAFETY: takes no arguments and requests access through the macOS consent UI.
+    unsafe { CGRequestPostEventAccess() };
 }
 
 pub fn paste() -> Result<String, String> {
